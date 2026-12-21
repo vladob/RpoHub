@@ -40,7 +40,7 @@ internal sealed class RpoIndex
         int count = 0;
         Entry chosen = default;
         bool boundary = false, uncertain = false, currentId = false, ended = false, future = false;
-        bool overlap = false;
+        bool overlap = false, activeIcoEndConflict = false;
         foreach (var subject in rows.GroupBy(x => x.Subject))
         {
             var first = subject.First();
@@ -62,6 +62,8 @@ internal sealed class RpoIndex
             var forms = active.Where(x => x.FormStart <= d && (x.FormEnd is null || x.FormEnd > d))
                 .Select(x => (x.Form,x.FormStart,x.FormEnd)).Distinct().ToArray();
             overlap |= active.Select(x => (x.Start,x.End)).Distinct().Skip(1).Any();
+            activeIcoEndConflict |= active.Any(current =>
+                subject.Any(other => other.Start == current.Start && other.End != current.End));
             boundary |= active.Any(x => x.FormStart <= d && x.FormEnd == d);
             uncertain |= active.Any(x => x.FormEnd < x.FormStart || x.FormStart is null && x.Form != 0 && !(x.FormEnd < d));
             chosen = first with { Form = forms.Length == 1 ? forms[0].Form : 0 };
@@ -83,7 +85,8 @@ internal sealed class RpoIndex
             if (alternatives.Length != count) throw new InvalidDataException("Inconsistent alternative set.");
             return new(count,default,"Multiple","AmbiguousIco",JsonSerializer.Serialize(alternatives));
         }
-        string? hold = boundary ? "DateBoundary" : uncertain || overlap ? "PeriodConflict" : null;
+        string? hold = boundary ? "DateBoundary" :
+            activeIcoEndConflict ? "ActiveIcoEndConflict" : uncertain || overlap ? "PeriodConflict" : null;
         if (count == 0) return new(0,default,"NoCandidate",hold ??
             (!currentId ? "HistoricalOrFutureId" : ended ? "Ended" : future ? "FutureEntity" : "NoRpo"));
         var category = chosen.Form switch

@@ -1,11 +1,23 @@
--- FS-007. Apply after 009 on a disposable integrated test copy.
+-- FS attribution. Apply after 009 using the dedicated deployment script for operational targets.
 SET ANSI_NULLS ON;
 SET QUOTED_IDENTIFIER ON;
 SET XACT_ABORT ON;
-IF DB_NAME() NOT LIKE 'RpoHub[_]Test[_]%' THROW 51300, 'FS attribution is isolated to test databases.', 1;
+IF DB_NAME() NOT LIKE 'RpoHub[_]Test[_]%' AND
+    (DB_NAME()<>'RegistersRpo2_20261220' OR CONVERT(sysname,SERVERPROPERTY('ServerName'))<>N'SRVHPV'
+     OR ISNULL(CONVERT(sysname,SESSION_CONTEXT(N'RpoHub.FsDeploy')),N'')<>DB_NAME())
+    THROW 51300, 'Use the FS deployment script on an allowlisted database.', 1;
 IF OBJECT_ID('etl.FsPublication','U') IS NULL THROW 51300, 'Apply FS ingestion first.', 1;
 
 BEGIN TRANSACTION;
+IF OBJECT_ID('etl.FsOperationalState','U') IS NULL
+BEGIN
+    CREATE TABLE etl.FsOperationalState (
+        Id tinyint NOT NULL PRIMARY KEY CHECK(Id=1),
+        Enabled bit NOT NULL
+    );
+    INSERT etl.FsOperationalState VALUES(1,0);
+END;
+
 IF OBJECT_ID('etl.FsMatchRun','U') IS NULL
 BEGIN
     CREATE TABLE etl.FsMatchRun (
@@ -69,6 +81,16 @@ IF NOT EXISTS(SELECT 1 FROM sys.indexes WHERE object_id=OBJECT_ID('registry.Subj
 COMMIT;
 GO
 
+CREATE OR ALTER FUNCTION etl.FsOperationalEnabled()
+RETURNS bit AS
+BEGIN
+    RETURN CASE WHEN DB_NAME()='RegistersRpo2_20261220'
+        AND CONVERT(sysname,SERVERPROPERTY('ServerName'))=N'SRVHPV'
+        AND EXISTS(SELECT 1 FROM etl.FsOperationalState WHERE Id=1 AND Enabled=1)
+        THEN 1 ELSE 0 END;
+END;
+GO
+
 -- Includes nonprojected decisions. The selection is the last fully published result per feed.
 CREATE OR ALTER VIEW registry.vFsCurrentRegistration AS
 SELECT h.RunId,h.RuleVersion,h.SourceCode,h.PublicationId,h.PeerPublicationId,h.RpoBatchId,b.SnapshotDate AS RpoDate,
@@ -100,6 +122,49 @@ RETURNS TABLE AS RETURN (
       AND (@Through IS NULL OR b.SnapshotDate<=@Through)
     ORDER BY b.SnapshotDate DESC
 );
+GO
+
+-- Read with the registration view under READ COMMITTED SNAPSHOT or SNAPSHOT for a coherent result.
+-- Freshness compares published inputs with the latest database state, as distinct from upstream availability.
+CREATE OR ALTER VIEW etl.vFsAttributionFreshness AS
+WITH Rpo AS
+(
+    SELECT TOP (1) b.Id,b.SnapshotDate,
+        CONVERT(bit,CASE WHEN NOT EXISTS (
+            SELECT 1 FROM etl.ImportBatch x WHERE x.SourceCode='RPO' AND x.BatchKind IN ('Initialization','Daily')
+                AND (x.Status<>'Completed' OR x.AppliedAtUtc IS NULL))
+          AND NOT EXISTS(SELECT 1 FROM raw.SourceRecord WHERE SourceCode='RPO' AND NormalizedAtUtc IS NULL)
+          AND NOT EXISTS(SELECT 1 FROM raw.SourceRecord WHERE SourceCode='RPO' AND LegalLifecycleNormalizedAtUtc IS NULL)
+          THEN 1 ELSE 0 END) AS IsClean
+    FROM etl.ImportBatch b
+    WHERE b.SourceCode='RPO' AND b.BatchKind IN ('Initialization','Daily')
+      AND b.AppliedAtUtc IS NOT NULL AND b.Status='Completed'
+    ORDER BY b.SnapshotDate DESC
+)
+SELECT f.SourceCode, s.PublicationId AS LatestPublicationId, s.SnapshotDate AS LatestListDate,
+       s.AcceptedAtUtc AS LatestAcceptedAtUtc, p.PublicationId AS LatestEligiblePeerId,
+       r.Id AS LatestRpoBatchId,r.SnapshotDate AS LatestRpoDate,ISNULL(r.IsClean,0) AS RpoClean,
+       h.RunId AS PublishedRunId,h.PublicationId AS PublishedPublicationId,hs.SnapshotDate AS PublishedListDate,
+       h.PeerPublicationId AS PublishedPeerId,h.RpoBatchId AS PublishedRpoBatchId,
+       rb.SnapshotDate AS PublishedRpoDate,h.RuleVersion,h.PublishedAtUtc,
+       CASE
+         WHEN DB_NAME() NOT LIKE 'RpoHub[_]Test[_]%' AND etl.FsOperationalEnabled()=0 THEN 'Disabled'
+         WHEN s.PublicationId IS NULL THEN 'NoSource'
+         WHEN ISNULL(r.IsClean,0)=0 OR r.SnapshotDate<s.SnapshotDate THEN 'WaitingForRpo'
+         WHEN h.RunId IS NULL THEN 'Unpublished'
+         WHEN h.PublicationId<>s.PublicationId OR h.PeerPublicationId IS DISTINCT FROM p.PublicationId
+           OR h.RpoBatchId<>r.Id OR h.RuleVersion<>'FS-008.1' THEN 'Stale'
+         ELSE 'Fresh' END AS Freshness
+FROM (VALUES ('FS_DSRDP','FS_DPHS'),('FS_DPHS','FS_DSRDP')) f(SourceCode,PeerCode)
+OUTER APPLY etl.FsSelected(f.SourceCode,NULL) s
+OUTER APPLY (
+    SELECT * FROM etl.FsSelected(f.PeerCode,s.SnapshotDate) WHERE s.PublicationId IS NOT NULL
+) p
+LEFT JOIN Rpo r ON 1=1
+LEFT JOIN etl.FsMatchRun h ON h.SourceCode=f.SourceCode AND h.IsCurrent=1
+LEFT JOIN etl.FsPublication hp ON hp.PublicationId=h.PublicationId
+LEFT JOIN etl.ImportBatch hs ON hs.Id=hp.ImportBatchId
+LEFT JOIN etl.ImportBatch rb ON rb.Id=h.RpoBatchId;
 GO
 
 -- Pin or validate inputs under the same lock order. Session-private #FsStage is built outside the switch.
@@ -140,8 +205,10 @@ AS
 BEGIN
     SET NOCOUNT ON;
     SET XACT_ABORT ON;
-    IF DB_NAME() NOT LIKE 'RpoHub[_]Test[_]%' OR @@TRANCOUNT<>0
-        THROW 51300,'Expected an isolated target and no ambient transaction.',1;
+    IF @@TRANCOUNT<>0 OR (DB_NAME() NOT LIKE 'RpoHub[_]Test[_]%' AND etl.FsOperationalEnabled()=0)
+        THROW 51300,'Expected an enabled FS target and no ambient transaction.',1;
+    IF @Version IS NULL OR @Version<>'FS-008.1'
+        THROW 51300,'Attribution publisher version differs from the deployed rules.',1;
     DECLARE @Resource nvarchar(255)=CONCAT('RpoHub:FS:Match:',@Source);
     IF ISNULL(APPLOCK_MODE('public',@Resource,'Session'),'')<>'Exclusive'
         THROW 51305,'Missing attribution lock.',1;

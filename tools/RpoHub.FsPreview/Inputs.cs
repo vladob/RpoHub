@@ -1,4 +1,5 @@
 using Microsoft.Data.SqlClient;
+using RpoHub.Infrastructure;
 using System.Data;
 using System.Text.Json;
 using System.Text.RegularExpressions;
@@ -12,25 +13,39 @@ internal record Publication(long Id, string Source, DateOnly Date, long Items, l
 
 internal record Checkpoint(Guid Batch, DateOnly Date, int Applied);
 
-internal sealed class Inputs(string fsDatabase, string rpoDatabase) : IDisposable
-{
-    private readonly SqlConnection fs = Open(fsDatabase);
-    private readonly SqlConnection rpo = Open(rpoDatabase);
+internal sealed class RpoNotReadyException(string message) : InvalidOperationException(message);
 
-    internal static SqlConnection Open(string catalog, bool publish = false)
+internal sealed class Inputs(string fsDatabase, string rpoDatabase, bool operational = false) : IDisposable
+{
+    private readonly SqlConnection fs = Open(fsDatabase, operational: operational);
+    private readonly SqlConnection rpo = Open(rpoDatabase, operational: operational);
+
+    internal static SqlConnection Open(string catalog, bool publish = false, bool operational = false)
     {
-        if (!Regex.IsMatch(catalog, @"\ARpoHub_Test_[a-zA-Z0-9_]+\z"))
-            throw new ArgumentException("Only local RpoHub_Test_* copies are permitted.");
-        var db = new SqlConnection(new SqlConnectionStringBuilder
+        var settings = new SqlConnectionStringBuilder
         {
             DataSource = "lpc:" + Environment.MachineName, InitialCatalog = catalog, IntegratedSecurity = true,
             ApplicationIntent = publish ? ApplicationIntent.ReadWrite : ApplicationIntent.ReadOnly,
             Encrypt = SqlConnectionEncryptOption.Optional, ConnectRetryCount = 0, Pooling = false,
             ApplicationName = publish ? "RpoHub.FsPublish" : "RpoHub.FsPreview"
-        }.ConnectionString);
-        db.Open();
-        if (db.Database != catalog) throw new InvalidOperationException("Unexpected catalog.");
-        return db;
+        };
+        bool test = Regex.IsMatch(catalog, @"\ARpoHub_Test_[a-zA-Z0-9_]+\z");
+        if (!test && (!operational || !FsOperationalTarget.Allows(settings, catalog)))
+            throw new ArgumentException("FS target is outside the database allowlist.");
+
+        var db = new SqlConnection(settings.ConnectionString);
+        try
+        {
+            db.Open();
+            if (db.Database != catalog) throw new InvalidOperationException("Unexpected catalog.");
+            if (!test) FsOperationalTarget.RequireEnabled(db);
+            return db;
+        }
+        catch
+        {
+            db.Dispose();
+            throw;
+        }
     }
 
     private static SqlCommand Query(SqlConnection db, string sql) => new(sql, db) { CommandTimeout = 900 };
@@ -52,7 +67,7 @@ internal sealed class Inputs(string fsDatabase, string rpoDatabase) : IDisposabl
             ORDER BY b.SnapshotDate DESC OPTION(MAXDOP 1)
             """);
         using var r = cmd.ExecuteReader();
-        if (!r.Read()) throw new InvalidOperationException("No clean applied RPO checkpoint.");
+        if (!r.Read()) throw new RpoNotReadyException("No clean applied RPO checkpoint.");
         return new(r.GetGuid(0), Day(r, 1)!.Value, r.GetInt32(2));
     }
 

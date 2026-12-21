@@ -8,7 +8,7 @@ namespace RpoHub.FsPreview;
 // Explicit test-only entry point. The same catalog owns raw FS observations and RPO subject identifiers.
 internal sealed class PublicationWriter : IDisposable
 {
-    internal const string Version = "FS-007.1";
+    internal const string Version = "FS-008.1";
     private readonly SqlConnection db;
     private readonly Publication publication;
     private readonly Checkpoint checkpoint;
@@ -17,11 +17,11 @@ internal sealed class PublicationWriter : IDisposable
     private readonly DataTable stage = new();
     public bool AlreadyPublished { get; }
 
-    public PublicationWriter(string catalog, Publication p, Checkpoint h)
+    public PublicationWriter(string catalog, Publication p, Checkpoint h, bool operational)
     {
         publication = p;
         checkpoint = h;
-        db = Inputs.Open(catalog, publish:true);
+        db = Inputs.Open(catalog, publish: true, operational: operational);
         try
         {
             using var pin = new SqlCommand("""

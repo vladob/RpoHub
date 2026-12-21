@@ -85,16 +85,18 @@ def item(ico, tax, kind=None):
     return "<ITEM>" + fields + "</ITEM>"
 
 
-def ingest(items, vat=False):
+def ingest(items, vat=False, list_date="19122026", publish_source=True):
     code, root = ("DS_DPHS", "ZoznamSubjektovRegistrovanychkDPH") if vat else ("DS_DSRDP","ZoznamSubjektovRegistrovanychNaDP")
     stem = code.lower()
     with zipfile.ZipFile(args.packages / (stem + ".zip")) as source:
         xsd = source.read(stem + ".xsd")
-    raw = f"<{root}><DatumAktualizacieZoznamu>19122026</DatumAktualizacieZoznamu><{code}>{''.join(items)}</{code}></{root}>"
+    raw = f"<{root}><DatumAktualizacieZoznamu>{list_date}</DatumAktualizacieZoznamu><{code}>{''.join(items)}</{code}></{root}>"
     path = folder / (stem + ".zip")
     with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as z:
         z.writestr(stem + ".xsd", xsd)
         z.writestr(stem + ".xml", raw.encode())
+    if not publish_source:
+        return
     prev = sql(f"SELECT PublicationId FROM etl.FsPublication WHERE SourceCode='{code.replace('DS_', 'FS_')}' AND IsSelected=1")
     invoke(args.worker, "fs-import", db, code, path, folder / "archive", *(["--replace",prev] if prev else []))
 
@@ -213,3 +215,30 @@ with tempfile.TemporaryDirectory() as work:
     check("EXISTS(SELECT 1 FROM etl.FsMatchRun WHERE SourceCode='FS_DPHS' AND IsCurrent=1 AND PeerPublicationId="
           "(SELECT PublicationId FROM etl.FsMatchRun WHERE SourceCode='FS_DSRDP' AND IsCurrent=1))")
     print("PASS stale peer, protected identifier refusal, corrected peer refresh")
+
+    # A same-start conflict affects only the I?O used by a currently eligible candidate.
+    sql("""INSERT registry.SubjectIdentifier(SubjectId,IdentifierTypeCode,IdentifierValue,SourceCode,ValidFrom,ValidTo)
+        SELECT SubjectId,'ICO','00000002','RPO','20200101','20210101'
+        FROM registry.SourceRecord WHERE SourceCode='RPO' AND SourceEntityId='2'""")
+    batch(25)
+    check("(SELECT COUNT(*) FROM etl.vFsAttributionFreshness WHERE Freshness='Stale')=2")
+    output = invoke(args.publisher, "--sync-fs", db, folder / "archive", folder)
+    assert output.count("freshness=Fresh") == 2, output
+    check(f"EXISTS(SELECT 1 FROM {view} WHERE IdentifierValue='0022345678' AND ReasonCode='ActiveIcoEndConflict')"
+          f" AND NOT EXISTS(SELECT 1 FROM {links} WHERE IdentifierValue='0022345678')")
+    output = invoke(args.publisher, "--sync-fs", db, folder / "archive", folder)
+    assert output.count("already published") == 2, output
+
+    # A future VAT publication can be ingested while only its attribution is deferred.
+    ingest([item("00000001","SK5555555555","?4")],True,list_date="26122026",publish_source=False)
+    output = invoke(args.publisher, "--sync-fs", db, folder / "archive", folder, failure="WaitingForRpo")
+    assert "FS_DPHS freshness=WaitingForRpo" in output and "FS_DSRDP freshness=Fresh" in output, output
+    check("(SELECT LatestListDate FROM etl.vFsAttributionFreshness WHERE SourceCode='FS_DPHS')='20261226'")
+    print("PASS live-style orchestration, idempotent retry, future list deferral, freshness and active I?O conflict")
+
+    # Leave an actual projected link for the deployment withdrawal smoke test.
+    subject(6, "00000006")
+    ingest([a,b,absent,item("00000006","0062345678")])
+    batch(26)
+    publish("both")
+    check(f"EXISTS(SELECT 1 FROM {links} WHERE SourceCode='FS_DSRDP' AND IdentifierValue='0062345678')")

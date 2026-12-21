@@ -8,12 +8,13 @@ namespace RpoHub.Infrastructure;
 public sealed class FsSnapshotImporter(HttpClient http, string connectionString)
 {
     public async Task ImportAsync(string database, string source, string input, string archiveRoot,
-        long? replace, CancellationToken token)
+        long? replace, CancellationToken token, bool operational = false)
     {
         var feed = FsFeed.Get(source);
         var target = new SqlConnectionStringBuilder(connectionString) { Pooling = false, ConnectRetryCount = 0 };
-        if (!database.StartsWith("RpoHub_Test_", StringComparison.Ordinal) || target.InitialCatalog != database)
-            throw new InvalidOperationException("FS ingestion requires an explicit matching RpoHub_Test_* database.");
+        bool test = database.StartsWith("RpoHub_Test_", StringComparison.Ordinal) && target.InitialCatalog == database;
+        if (!test && (!operational || !FsOperationalTarget.Allows(target, database)))
+            throw new InvalidOperationException("FS ingestion requires an isolated test database or the allowlisted operational target.");
 
         var time = Stopwatch.StartNew();
         Directory.CreateDirectory(archiveRoot);
@@ -28,6 +29,7 @@ public sealed class FsSnapshotImporter(HttpClient http, string connectionString)
             await using var db = new SqlConnection(target.ConnectionString);
             await db.OpenAsync(token);
             if (db.Database != database) throw new InvalidOperationException("Wrong database.");
+            if (!test) FsOperationalTarget.RequireEnabled(db);
             using var acquireLock = db.CreateCommand();
             acquireLock.CommandText = """
                 DECLARE @result int;

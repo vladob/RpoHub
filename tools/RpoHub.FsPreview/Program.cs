@@ -7,8 +7,14 @@ CultureInfo.CurrentCulture = CultureInfo.InvariantCulture;
 if (args is ["--self-test"]) { Fixtures.Run(); return; }
 if (args is ["--publish-test", var target, var source])
 {
-    try { PublishTest(target,source); }
+    try { Publish(target,source,operational: false); }
     catch (Exception ex) { Console.Error.WriteLine(ex.Message); Environment.ExitCode=1; }
+    return;
+}
+if (args.Length > 0 && args[0] is "--sync-fs" or "--import-fs")
+{
+    try { Environment.ExitCode = await FsOperations.RunAsync(args, Publish); }
+    catch (Exception ex) { Console.Error.WriteLine(ex.Message); Environment.ExitCode = 1; }
     return;
 }
 if (args.Length != 3 || args[0] == args[1])
@@ -29,14 +35,14 @@ var summaries = new List<object>();
 foreach (var p in pubs) Process(p);
 if (inputs.Watermark() != h || pubs.Any(p => inputs.Selected(p.Source) != p))
     throw new InvalidOperationException("Checkpoint or selected publication changed. Discard this preview.");
-var manifest = new { Version="FS-006.1", Rpo=args[1], Fs=args[0], Checkpoint=h,
+var manifest = new { Version=PublicationWriter.Version, Rpo=args[1], Fs=args[0], Checkpoint=h,
     ElapsedSeconds=watch.Elapsed.TotalSeconds, PeakWorkingSet=ProcessMemory(), Results=summaries };
 File.WriteAllText(Path.Combine(output,"complete.json"),JsonSerializer.Serialize(manifest,new JsonSerializerOptions{WriteIndented=true}));
 Log("Complete, still pinned");
 
 static long ProcessMemory() => System.Diagnostics.Process.GetCurrentProcess().PeakWorkingSet64;
 
-static void PublishTest(string database,string source)
+static int Publish(string database, string source, bool operational)
 {
     string[] feeds = source switch
     {
@@ -44,7 +50,8 @@ static void PublishTest(string database,string source)
         "FS_DSRDP" or "FS_DPHS" => [source],
         _ => throw new ArgumentException("Expected FS_DSRDP, FS_DPHS or both.")
     };
-    using var inputs = new Inputs(database,database);
+    using var inputs = new Inputs(database,database,operational);
+    bool deferred = false;
     var time=Stopwatch.StartNew();
     var h=inputs.Watermark();
     RpoIndex? index=null;
@@ -52,8 +59,14 @@ static void PublishTest(string database,string source)
     {
         var p=inputs.Selected(feed);
         Console.WriteLine($"{feed} P={p.Id} D={p.Date:yyyy-MM-dd} H={h.Date:yyyy-MM-dd} batch={h.Batch} SHA256={p.Sha}");
-        if (p.Date>h.Date) throw new InvalidOperationException("WaitingForRpo");
-        using var writer=new PublicationWriter(database,p,h);
+        if (p.Date > h.Date)
+        {
+            if (!operational) throw new InvalidOperationException("WaitingForRpo");
+            Console.WriteLine($"{feed} WaitingForRpo list={p.Date:yyyy-MM-dd} checkpoint={h.Date:yyyy-MM-dd}");
+            deferred = true;
+            continue;
+        }
+        using var writer = new PublicationWriter(database,p,h,operational);
         if (writer.AlreadyPublished) { Console.WriteLine($"{feed} already published"); continue; }
         if (index is null)
         {
@@ -83,6 +96,7 @@ static void PublishTest(string database,string source)
         Console.WriteLine($"{feed} elapsedMs={time.ElapsedMilliseconds}");
     }
     Console.WriteLine($"completeMs={time.ElapsedMilliseconds} peakBytes={ProcessMemory()}");
+    return deferred ? 2 : 0;
 }
 
 void Process(Publication p)

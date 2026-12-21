@@ -81,7 +81,7 @@ internal static class Rules
             return new("Review","InvalidTax");
         if (row.Key < 0) return new("Unmatched",row.Key == -1 ? "MissingIco" : "NonStandardIco");
         if (c.Count > 1) return new("Ambiguous","AmbiguousIco");
-        if (c.Hold is "DateBoundary" or "PeriodConflict" or "UnclearForm") return new("Review",c.Hold);
+        if (c.Hold is "DateBoundary" or "PeriodConflict" or "UnclearForm" or "ActiveIcoEndConflict") return new("Review",c.Hold);
         if (c.Count == 0) return new("Unmatched",c.Hold!);
         if (!c.InScope) return new("Excluded","OutsideScope");
         if (set.Conflict(row) is string conflict) return new("Review",conflict);
