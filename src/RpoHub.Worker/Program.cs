@@ -3,6 +3,30 @@ using Microsoft.Data.SqlClient;
 using RpoHub.Infrastructure;
 using RpoHub.Worker;
 
+if (args.FirstOrDefault()?.StartsWith("fs-", StringComparison.OrdinalIgnoreCase) == true)
+{
+    try
+    {
+        if (args[0] != "fs-import" || args.Length is not (5 or 7) ||
+            (args.Length == 7 && (args[5] != "--replace" || !long.TryParse(args[6], out var id) || id <= 0)))
+            throw new ArgumentException("fs-import <test-database> <DS_DSRDP|DS_DPHS> <zip|--remote> <archive-root> [--replace <publication-id>]");
+        var runner = Host.CreateApplicationBuilder();
+        runner.Services.AddRpoHubInfrastructure(runner.Configuration);
+        using var host = runner.Build();
+        using var stop = new CancellationTokenSource();
+        Console.CancelKeyPress += (_, e) => { e.Cancel = true; stop.Cancel(); };
+        await host.Services.GetRequiredService<FsSnapshotImporter>().ImportAsync(
+            args[1], args[2], args[3], args[4], args.Length == 7 ? long.Parse(args[6], CultureInfo.InvariantCulture) : null, stop.Token);
+    }
+    catch (Exception error)
+    {
+        Console.Error.WriteLine(error is System.Xml.Schema.XmlSchemaException or System.Xml.XmlException
+            ? "Invalid FS XML or schema." : error.Message);
+        Environment.ExitCode = 1;
+    }
+    return;
+}
+
 if (args.FirstOrDefault() == "sync")
 {
     if (args.Length != 5)

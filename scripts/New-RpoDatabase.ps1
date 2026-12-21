@@ -6,7 +6,7 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 $folder = Join-Path $PSScriptRoot '..\database'
-$files = foreach ($number in '001','002','003','004','005','007','008') {
+$files = foreach ($number in '001','002','003','004','005','007','008','009') {
     $script = @(Get-ChildItem -LiteralPath $folder -Filter "$($number)_*.sql" -File)
     if ($script.Count -ne 1) { throw "Expected one schema script for $number" }
     $script[0].FullName

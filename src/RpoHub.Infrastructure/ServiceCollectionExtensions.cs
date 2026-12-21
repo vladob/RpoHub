@@ -25,6 +25,9 @@ public static class ServiceCollectionExtensions
         var connectionString = configuration.GetConnectionString("Registers")
             ?? throw new InvalidOperationException("ConnectionStrings:Registers is required.");
         services.AddSingleton<IImportStateStore>(_ => new SqlImportStateStore(connectionString));
+        services.AddHttpClient("FsSnapshot", client => client.Timeout = TimeSpan.FromMinutes(5));
+        services.AddTransient(provider => new FsSnapshotImporter(
+            provider.GetRequiredService<IHttpClientFactory>().CreateClient("FsSnapshot"), connectionString));
         services.AddSingleton<IRawRecordStore>(_ => new SqlRawRecordStore(connectionString));
         services.AddSingleton<IRpoCoreNormalizer>(_ => new SqlRpoCoreNormalizer(connectionString));
         services.AddSingleton<IRpoLegalLifecycleNormalizer>(_ => new SqlRpoLegalLifecycleNormalizer(connectionString));
