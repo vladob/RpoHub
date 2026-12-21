@@ -1,0 +1,195 @@
+using System.Data;
+using System.Globalization;
+using Microsoft.Data.SqlClient;
+using Microsoft.Extensions.Logging;
+using RpoHub.Application;
+
+namespace RpoHub.Infrastructure;
+
+public sealed class RpoSynchronization(
+    string connectionString,
+    IRpoExportCatalog catalog,
+    StartRpoInitialization start,
+    IInitializationFileImporter initialization,
+    IRpoCoreNormalizer core,
+    IRpoLegalLifecycleNormalizer lifecycle,
+    IHttpClientFactory clients,
+    ILogger<RpoSynchronization> logger,
+    int batchSize)
+{
+    public async Task RunAsync(DateOnly snapshot, DateOnly through, CancellationToken ct)
+    {
+        if (through < snapshot) throw new ArgumentException("Target precedes the snapshot.");
+        // Session ownership covers the gap between commits. Never reconnect and
+        // continue a run after losing this lock or its private staging table.
+        await using var db = new SqlConnection(new SqlConnectionStringBuilder(connectionString)
+            { Pooling = false, ConnectRetryCount = 0 }.ConnectionString);
+        await db.OpenAsync(ct);
+        await using var claim = new SqlCommand("""
+            DECLARE @rc int;
+            EXEC @rc = sys.sp_getapplock @Resource = 'RpoHub:RPO:Sync',
+                @LockMode = 'Exclusive', @LockOwner = 'Session', @LockTimeout = 0;
+            IF @rc < 0 THROW 51014, 'Another synchronization is active.', 1;
+            IF OBJECT_ID('raw.UQ_RawSourceRecord_Observation','UQ') IS NULL
+                THROW 51015, 'Apply incremental schema script 008 first.', 1;
+            """, db);
+        await claim.ExecuteNonQueryAsync(ct);
+
+        var history = await ReadHistoryAsync(db, snapshot, through, ct);
+        if (history.Count == 0)
+        {
+            await start.ExecuteAsync(snapshot, ct);
+            history = await ReadHistoryAsync(db, snapshot, through, ct);
+        }
+
+        var last = history[^1];
+        if (last.Date == snapshot && last.Status == "Started")
+        {
+            while (true)
+            {
+                var result = await initialization.ImportNextAsync(last.Id, ct);
+                if (result.BatchCompleted) break;
+                if (result.FileId is null)
+                    throw new InvalidOperationException("Initialization is busy or a file exhausted its retries.");
+            }
+        }
+
+        // A staged daily survives process death, even if the source expires.
+        if (!last.Applied) await FinishAsync(db, last.Id, last.Date, ct);
+        if (through == snapshot) return;
+
+        var files = (await catalog.ListDailyFilesAsync(ct)).ToDictionary(f => f.Key, StringComparer.Ordinal);
+        foreach (var registered in history.Skip(1))
+        {
+            if (files.TryGetValue(Key(registered.Date), out var known) &&
+                (known.Size != registered.Size || known.ETag != registered.ETag))
+                throw new InvalidDataException($"Catalog changed for applied file {known.Key}.");
+        }
+
+        using var client = clients.CreateClient("RpoPayload");
+        for (var date = last.Date.AddDays(1); date <= through; date = date.AddDays(1))
+        {
+            if (!files.TryGetValue(Key(date), out var file))
+                throw new InvalidDataException($"Missing consecutive daily export {Key(date)}.");
+            var (rows, _) = await RpoPayload.StageAsync(client, file, date, db, null, logger, ct);
+            var batchId = await PublishDailyAsync(db, file, date, rows, ct);
+            logger.LogInformation("Published {Rows} raw observations for {Date}.", rows, date);
+            await FinishAsync(db, batchId, date, ct);
+        }
+    }
+
+    private static string Key(DateOnly date) =>
+        "batch-daily/actual_" + date.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture) + ".json.gz";
+
+    private sealed record Batch(Guid Id, DateOnly Date, string Status, bool Applied, long? Size, string? ETag);
+
+    private static async Task<List<Batch>> ReadHistoryAsync(SqlConnection db, DateOnly snapshot, DateOnly through, CancellationToken ct)
+    {
+        const string sql = """
+            SELECT b.Id, b.SnapshotDate, b.BatchKind, b.Status, b.AppliedAtUtc,
+                   f.RemoteKey, f.SizeBytes, f.ETag, f.Status
+            FROM etl.ImportBatch b
+            LEFT JOIN etl.ImportFile f ON b.BatchKind = 'Daily' AND f.ImportBatchId = b.Id
+            WHERE b.SourceCode = 'RPO' AND b.BatchKind IN ('Initialization','Daily')
+            ORDER BY b.SnapshotDate;
+            """;
+        await using var command = new SqlCommand(sql, db);
+        await using var reader = await command.ExecuteReaderAsync(ct);
+        var batches = new List<Batch>();
+        while (await reader.ReadAsync(ct))
+        {
+            var date = DateOnly.FromDateTime(reader.GetDateTime(1));
+            var status = reader.GetString(3);
+            var applied = !reader.IsDBNull(4);
+            var first = batches.Count == 0;
+            if (date != snapshot.AddDays(batches.Count) || date > through ||
+                reader.GetString(2) != (first ? "Initialization" : "Daily") ||
+                status is not ("Started" or "Completed") || (applied && status != "Completed") ||
+                (!first && (!batches[^1].Applied || reader.IsDBNull(5) ||
+                            reader.GetString(5) != Key(date) || reader.GetString(8) != "Imported")))
+                throw new InvalidOperationException($"Unexpected RPO history at {date:yyyy-MM-dd}. Check snapshot, target and batch sequence.");
+
+            batches.Add(new Batch(reader.GetGuid(0), date, status, applied,
+                reader.IsDBNull(6) ? null : reader.GetInt64(6), reader.IsDBNull(7) ? null : reader.GetString(7)));
+        }
+        return batches;
+    }
+
+    private static async Task<Guid> PublishDailyAsync(SqlConnection db, RemoteFile file, DateOnly date, long rows, CancellationToken ct)
+    {
+        const string sql = """
+            SET XACT_ABORT ON;
+            BEGIN TRANSACTION;
+            IF NOT EXISTS (SELECT 1 FROM etl.ImportBatch
+                WHERE SourceCode = 'RPO' AND BatchKind IN ('Initialization','Daily')
+                  AND SnapshotDate = DATEADD(day,-1,@date) AND Status = 'Completed' AND AppliedAtUtc IS NOT NULL)
+                THROW 51016, 'Previous export is not applied.', 1;
+
+            DECLARE @batch uniqueidentifier = NEWID(), @file uniqueidentifier;
+            INSERT etl.ImportBatch (Id,SourceCode,BatchKind,SnapshotDate,Status)
+            VALUES (@batch,'RPO','Daily',@date,'Started');
+
+            SELECT @file = Id FROM etl.ImportFile WITH (UPDLOCK,HOLDLOCK)
+            WHERE SourceCode = 'RPO' AND RemoteKey = @key;
+            IF @file IS NULL
+            BEGIN
+                SET @file = NEWID();
+                INSERT etl.ImportFile (Id,SourceCode,BatchKind,RemoteKey,RemoteUri,Status)
+                VALUES (@file,'RPO','Daily',@key,@uri,'Discovered');
+            END;
+            UPDATE etl.ImportFile SET ImportBatchId = @batch, RemoteUri = @uri, SizeBytes = @size,
+                ETag = @etag, SourceModifiedAtUtc = @modified, AttemptCount = AttemptCount + 1,
+                LastAttemptAtUtc = SYSUTCDATETIME(), Status = 'Imported', ImportedAtUtc = SYSUTCDATETIME(),
+                [RowCount] = @rows, ErrorMessage = NULL
+            WHERE Id = @file AND ImportBatchId IS NULL AND Status = 'Discovered' AND BatchKind = 'Daily';
+            IF @@ROWCOUNT <> 1 THROW 51017, 'Daily file already claimed.', 1;
+
+            INSERT raw.SourceRecord (SourceCode,SourceEntityId,JsonData,ContentHash,ImportFileId)
+            SELECT 'RPO',SourceEntityId,JsonData,ContentHash,@file FROM #RawSourceRecordBatch;
+            IF @@ROWCOUNT <> @rows THROW 51018, 'Incomplete daily staging.', 1;
+            DROP TABLE #RawSourceRecordBatch;
+            COMMIT TRANSACTION;
+            SELECT @batch;
+            """;
+        await using var command = new SqlCommand(sql, db) { CommandTimeout = 300 };
+        command.Parameters.Add("@date", SqlDbType.Date).Value = date.ToDateTime(TimeOnly.MinValue);
+        command.Parameters.AddWithValue("@key", file.Key);
+        command.Parameters.AddWithValue("@uri", file.DownloadUri.ToString());
+        command.Parameters.AddWithValue("@size", (object?)file.Size ?? DBNull.Value);
+        command.Parameters.AddWithValue("@etag", (object?)file.ETag ?? DBNull.Value);
+        command.Parameters.AddWithValue("@modified", (object?)file.ModifiedAtUtc ?? DBNull.Value);
+        command.Parameters.AddWithValue("@rows", rows);
+        return (Guid)(await command.ExecuteScalarAsync(ct))!;
+    }
+
+    private async Task FinishAsync(SqlConnection db, Guid id, DateOnly date, CancellationToken ct)
+    {
+        while (true)
+        {
+            var result = await core.NormalizeNextBatchAsync(batchSize, ct);
+            if (result.LockUnavailable) await Task.Delay(500, ct);
+            else if (result.NormalizedRecords == 0) break;
+        }
+        while (true)
+        {
+            var result = await lifecycle.NormalizeNextBatchAsync(batchSize, ct);
+            if (result.LockUnavailable) await Task.Delay(500, ct);
+            else if (result.NormalizedRecords == 0) break;
+        }
+        // An empty result alone does not prove that every pending row was eligible.
+        const string sql = """
+            IF EXISTS (SELECT 1 FROM raw.SourceRecord WHERE SourceCode='RPO' AND NormalizedAtUtc IS NULL)
+                OR EXISTS (SELECT 1 FROM raw.SourceRecord WHERE SourceCode='RPO' AND LegalLifecycleNormalizedAtUtc IS NULL)
+                THROW 51019, 'Normalization still pending. Resume this export.', 1;
+            UPDATE etl.ImportBatch SET AppliedAtUtc = SYSUTCDATETIME(), Status = 'Completed',
+                CompletedAtUtc = COALESCE(CompletedAtUtc,SYSUTCDATETIME())
+            WHERE Id = @id AND AppliedAtUtc IS NULL AND
+                ((BatchKind = 'Initialization' AND Status = 'Completed') OR (BatchKind = 'Daily' AND Status = 'Started'));
+            IF @@ROWCOUNT <> 1 THROW 51020, 'Unexpected checkpoint state.', 1;
+            """;
+        await using var command = new SqlCommand(sql, db) { CommandTimeout = 300 };
+        command.Parameters.AddWithValue("@id", id);
+        await command.ExecuteNonQueryAsync(ct);
+        logger.LogInformation("Applied RPO export {Date}.", date);
+    }
+}

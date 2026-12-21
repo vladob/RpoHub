@@ -25,10 +25,10 @@ public sealed class SqlImportStateStore(string connectionString) : IImportStateS
     public async Task RecordDiscoveredFilesAsync(IEnumerable<RemoteFile> files, string batchKind, CancellationToken cancellationToken)
     {
         const string sql = """
-            MERGE etl.ImportFile AS target
+            MERGE etl.ImportFile WITH (HOLDLOCK) AS target
             USING (SELECT @SourceCode AS SourceCode, @RemoteKey AS RemoteKey) AS source
               ON target.SourceCode = source.SourceCode AND target.RemoteKey = source.RemoteKey
-            WHEN MATCHED THEN UPDATE SET RemoteUri=@RemoteUri, SizeBytes=@SizeBytes, ETag=@ETag, SourceModifiedAtUtc=@ModifiedAt
+            WHEN MATCHED AND target.ImportBatchId IS NULL THEN UPDATE SET RemoteUri=@RemoteUri, SizeBytes=@SizeBytes, ETag=@ETag, SourceModifiedAtUtc=@ModifiedAt
             WHEN NOT MATCHED THEN INSERT (SourceCode, RemoteKey, RemoteUri, BatchKind, Status, SizeBytes, ETag, SourceModifiedAtUtc)
                  VALUES (@SourceCode, @RemoteKey, @RemoteUri, @BatchKind, 'Discovered', @SizeBytes, @ETag, @ModifiedAt);
             """;
@@ -141,8 +141,17 @@ public sealed class SqlRawRecordStore(string connectionString) : IRawRecordStore
     public async Task StageAsync(SourceRecordKey key, string json, DateTimeOffset? sourceModifiedAtUtc, Guid importFileId, CancellationToken cancellationToken)
     {
         const string sql = """
-            INSERT raw.SourceRecord (SourceCode, SourceEntityId, JsonData, ContentHash, SourceModifiedAtUtc, ImportFileId)
-            VALUES (@SourceCode, @SourceEntityId, @JsonData, @ContentHash, @SourceModifiedAtUtc, @ImportFileId);
+            SET XACT_ABORT ON;
+            BEGIN TRANSACTION;
+            DECLARE @prior binary(32);
+            SELECT @prior = ContentHash FROM raw.SourceRecord WITH (UPDLOCK,HOLDLOCK)
+            WHERE ImportFileId = @ImportFileId AND SourceCode = @SourceCode AND SourceEntityId = @SourceEntityId;
+            IF @prior IS NULL
+                INSERT raw.SourceRecord (SourceCode, SourceEntityId, JsonData, ContentHash, SourceModifiedAtUtc, ImportFileId)
+                VALUES (@SourceCode, @SourceEntityId, @JsonData, @ContentHash, @SourceModifiedAtUtc, @ImportFileId);
+            ELSE IF @prior <> @ContentHash
+                THROW 51012, 'Different content on retry of the same file.', 1;
+            COMMIT TRANSACTION;
             """;
         await using var connection = new SqlConnection(connectionString);
         await connection.OpenAsync(cancellationToken);

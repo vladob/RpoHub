@@ -88,6 +88,7 @@ AS
 BEGIN
 	SET NOCOUNT ON;
 	SET XACT_ABORT ON;
+	SET TRANSACTION ISOLATION LEVEL READ COMMITTED;
 
 	IF @BatchSize < 1 OR @BatchSize > 20000
 		THROW 51007, 'Batch size must be between 1 and 20000.', 1;
@@ -148,7 +149,7 @@ BEGIN
 				WHEN 'false' THEN CAST(0 AS bit)
 				ELSE NULL
 			END
-		FROM [raw].[SourceRecord] AS [raw] WITH (UPDLOCK, READPAST, ROWLOCK)
+		FROM [raw].[SourceRecord] AS [raw] WITH (UPDLOCK, ROWLOCK)
 		INNER JOIN [registry].[SourceRecord] AS [source]
 			ON [source].[SourceCode] = [raw].[SourceCode]
 		   AND [source].[SourceEntityId] = [raw].[SourceEntityId]
@@ -156,6 +157,8 @@ BEGIN
 		WHERE [raw].[SourceCode] = 'RPO'
 		  AND [raw].[NormalizedAtUtc] IS NOT NULL
 		  AND [raw].[LegalLifecycleNormalizedAtUtc] IS NULL
+		  AND EXISTS (SELECT 1 FROM [etl].[ImportFile] f
+		              WHERE f.Id = [raw].[ImportFileId] AND f.Status = 'Imported')
 		  AND [source].[SubjectId] IS NOT NULL
 		ORDER BY [raw].[Id];
 
@@ -280,6 +283,10 @@ BEGIN
 		  AND [legalForm].[ValidTo] < [legalForm].[ValidFrom];
 
 		SET @QualityObservations += @@ROWCOUNT;
+
+		-- Reconcile the complete RPO legal-form history in this transaction.
+		DELETE f FROM registry.SubjectLegalForm f JOIN #Pending p ON p.SubjectId = f.SubjectId
+		WHERE f.SourceCode = 'RPO';
 
 		INSERT INTO [registry].[SubjectLegalForm]
 			([SubjectId], [LegalFormCode], [LegalFormName], [CodelistCode], [SourceCode], [ValidFrom], [ValidTo], [AttributionHash])

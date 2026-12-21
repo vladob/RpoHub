@@ -77,6 +77,8 @@ public sealed class RpoExportCatalog(HttpClient httpClient, IOptions<RpoOptions>
         response.EnsureSuccessStatusCode();
         var xml = XDocument.Load(await response.Content.ReadAsStreamAsync(cancellationToken));
         var ns = xml.Root?.Name.Namespace ?? XNamespace.None;
+        if (xml.Root?.Element(ns + "IsTruncated")?.Value == "true")
+            throw new InvalidDataException("Incomplete RPO listing. Follow continuation tokens before importing.");
         return xml.Descendants(ns + "Contents").Select(node =>
         {
             var key = (string?)node.Element(ns + "Key") ?? string.Empty;

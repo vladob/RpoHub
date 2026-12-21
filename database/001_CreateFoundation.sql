@@ -69,7 +69,7 @@ CREATE TABLE [raw].[SourceRecord]
 	[LoadedAtUtc]				datetime2(3)			NOT NULL CONSTRAINT [DF_RawSourceRecord_Loaded] DEFAULT SYSUTCDATETIME(),
 	[NormalizedAtUtc]			datetime2(3)			NULL,
 	CONSTRAINT [CK_RawSourceRecord_Json] CHECK (ISJSON([JsonData]) = 1),
-	CONSTRAINT [UQ_RawSourceRecord_Version] UNIQUE ([SourceCode], [SourceEntityId], [ContentHash])
+	CONSTRAINT [UQ_RawSourceRecord_Observation] UNIQUE ([ImportFileId], [SourceCode], [SourceEntityId])
 );
 CREATE INDEX [IX_RawSourceRecord_Pending] ON [raw].[SourceRecord] ([SourceCode], [NormalizedAtUtc]) INCLUDE ([SourceEntityId], [SourceModifiedAtUtc]);
 

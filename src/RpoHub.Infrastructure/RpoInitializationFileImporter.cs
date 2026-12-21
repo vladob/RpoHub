@@ -1,13 +1,7 @@
 using System.Data;
 using System.Globalization;
-using System.IO.Compression;
-using System.Net.Http.Headers;
-using System.Security.Cryptography;
-using System.Text;
 using Microsoft.Data.SqlClient;
 using Microsoft.Extensions.Logging;
-using Newtonsoft.Json;
-using Newtonsoft.Json.Linq;
 using RpoHub.Application;
 
 namespace RpoHub.Infrastructure;
@@ -17,8 +11,6 @@ public sealed class RpoInitializationFileImporter(
     string connectionString,
     ILogger<RpoInitializationFileImporter> logger) : IInitializationFileImporter
 {
-    private const int RawBatchSize = 2_000;
-
     public async Task<InitializationFileImportResult?> ImportNextStartedBatchAsync(CancellationToken cancellationToken)
     {
         const string sql = """
@@ -38,7 +30,12 @@ public sealed class RpoInitializationFileImporter(
 
     public async Task<InitializationFileImportResult> ImportNextAsync(Guid batchId, CancellationToken cancellationToken)
     {
-        var file = await ClaimNextFileAsync(batchId, cancellationToken);
+        // Hold ownership until file completion, including across chunk commits.
+        // Closing the physical session releases the lock even after a crash.
+        await using var connection = new SqlConnection(new SqlConnectionStringBuilder(connectionString)
+            { Pooling = false, ConnectRetryCount = 0 }.ConnectionString);
+        await connection.OpenAsync(cancellationToken);
+        var file = await ClaimNextFileAsync(connection, batchId, cancellationToken);
         if (file is null)
             return new InitializationFileImportResult(null, null, 0, 0, "NoPendingFiles", await IsBatchCompleteAsync(batchId, cancellationToken));
 
@@ -46,81 +43,30 @@ public sealed class RpoInitializationFileImporter(
         long rowsInserted = 0;
         try
         {
-            using var response = await httpClient.GetAsync(file.RemoteUri, HttpCompletionOption.ResponseHeadersRead, cancellationToken);
-            response.EnsureSuccessStatusCode();
-            ValidateResponseMetadata(file, response.Content.Headers.ContentLength, response.Headers.ETag);
-
-            await using var responseStream = await response.Content.ReadAsStreamAsync(cancellationToken);
-            await using var gzipStream = new GZipStream(responseStream, CompressionMode.Decompress, leaveOpen: false);
-            using var textReader = new StreamReader(gzipStream, new UTF8Encoding(false, true), true, 1024 * 1024, leaveOpen: false);
-            using var jsonReader = new JsonTextReader(textReader)
-            {
-                CloseInput = false,
-                DateParseHandling = DateParseHandling.None,
-                FloatParseHandling = FloatParseHandling.Decimal
-            };
-
-            var exportDate = await MoveToResultsArrayAsync(jsonReader, cancellationToken);
-            if (exportDate != file.SnapshotDate)
-                throw new InvalidDataException($"File export date {exportDate:yyyy-MM-dd} does not match batch snapshot {file.SnapshotDate:yyyy-MM-dd}.");
-
-            await using var sqlConnection = new SqlConnection(connectionString);
-            await sqlConnection.OpenAsync(cancellationToken);
-            await CreateRawBatchTableAsync(sqlConnection, cancellationToken);
-            var batch = new List<RawRecord>(RawBatchSize);
-            var reachedEndOfResults = false;
-
-            while (await jsonReader.ReadAsync(cancellationToken))
-            {
-                if (jsonReader.TokenType == JsonToken.EndArray)
-                {
-                    reachedEndOfResults = true;
-                    break;
-                }
-
-                if (jsonReader.TokenType != JsonToken.StartObject)
-                    continue;
-
-                var organization = await JObject.LoadAsync(jsonReader, null, cancellationToken);
-                var sourceEntityId = organization.Value<long?>("id")
-                    ?? throw new InvalidDataException("An organization in the results array has no numeric id.");
-                var json = organization.ToString(Formatting.None);
-                batch.Add(new RawRecord(sourceEntityId.ToString(CultureInfo.InvariantCulture), json, SHA256.HashData(Encoding.UTF8.GetBytes(json))));
-                rowsRead++;
-
-                if (batch.Count < RawBatchSize)
-                    continue;
-
-                rowsInserted += await WriteRawBatchAsync(sqlConnection, file.Id, batch, cancellationToken);
-                batch.Clear();
-                logger.LogInformation("Imported {RowsRead} records from {RemoteKey}.", rowsRead, file.RemoteKey);
-            }
-
-            if (!reachedEndOfResults)
-                throw new InvalidDataException("The results array ended unexpectedly.");
-            if (batch.Count > 0)
-                rowsInserted += await WriteRawBatchAsync(sqlConnection, file.Id, batch, cancellationToken);
-
-            var batchCompleted = await CompleteFileAsync(file, rowsRead, cancellationToken);
+            var remote = new RemoteFile(file.RemoteKey, file.RemoteUri, file.SizeBytes, null, file.ETag);
+            (rowsRead, rowsInserted) = await RpoPayload.StageAsync(httpClient, remote, file.SnapshotDate,
+                connection, file.Id, logger, cancellationToken);
+            var batchCompleted = await CompleteFileAsync(connection, file, rowsRead, cancellationToken);
             logger.LogInformation("Completed {RemoteKey}: {RowsRead} read, {RowsInserted} newly inserted.", file.RemoteKey, rowsRead, rowsInserted);
             return new InitializationFileImportResult(file.Id, file.RemoteKey, rowsRead, rowsInserted, "Imported", batchCompleted);
         }
         catch (Exception exception)
         {
-            await FailFileAsync(file.Id, exception, CancellationToken.None);
+            if (connection.State == ConnectionState.Open)
+                await FailFileAsync(connection, file.Id, exception, CancellationToken.None);
             logger.LogError(exception, "Import failed for {RemoteKey} after {RowsRead} records.", file.RemoteKey, rowsRead);
             throw;
         }
     }
 
-    private async Task<ImportFileWorkItem?> ClaimNextFileAsync(Guid batchId, CancellationToken cancellationToken)
+    private static async Task<ImportFileWorkItem?> ClaimNextFileAsync(SqlConnection connection, Guid batchId, CancellationToken cancellationToken)
     {
         const string acquireLockSql = """
             DECLARE @LockResult int;
             EXEC @LockResult = [sys].[sp_getapplock]
                 @Resource = N'RpoHub:RPO:InitializationFileClaim',
                 @LockMode = N'Exclusive',
-                @LockOwner = N'Transaction',
+                @LockOwner = N'Session',
                 @LockTimeout = 0;
             SELECT @LockResult;
             """;
@@ -132,17 +78,10 @@ public sealed class RpoInitializationFileImporter(
             WHERE [file].[ImportBatchId] = @BatchId
               AND [batch].[Status] = 'Started'
               AND [file].[BatchKind] = 'Initialization'
-              AND [file].[Status] IN ('Discovered', 'Failed')
-              AND [file].[AttemptCount] < 3
+              AND (([file].[Status] IN ('Discovered', 'Failed') AND [file].[AttemptCount] < 3)
+                   OR [file].[Status] = 'Importing')
               AND [file].[RemoteKey] LIKE '%.json.gz'
-              AND NOT EXISTS
-              (
-                  SELECT 1
-                  FROM [etl].[ImportFile] AS [running] WITH (UPDLOCK, HOLDLOCK)
-                  WHERE [running].[ImportBatchId] = @BatchId
-                    AND [running].[Status] = 'Importing'
-              )
-            ORDER BY [file].[SizeBytes], [file].[RemoteKey];
+            ORDER BY CASE WHEN [file].[Status] = 'Importing' THEN 0 ELSE 1 END, [file].[SizeBytes], [file].[RemoteKey];
             """;
         const string claimSql = """
             UPDATE [etl].[ImportFile]
@@ -151,12 +90,9 @@ public sealed class RpoInitializationFileImporter(
                 [LastAttemptAtUtc] = SYSUTCDATETIME(),
                 [ErrorMessage] = NULL
             WHERE [Id] = @FileId
-              AND [Status] IN ('Discovered', 'Failed')
-              AND [AttemptCount] < 3;
+              AND [Status] IN ('Discovered', 'Failed', 'Importing');
             """;
 
-        await using var connection = new SqlConnection(connectionString);
-        await connection.OpenAsync(cancellationToken);
         await using var transaction = (SqlTransaction)await connection.BeginTransactionAsync(IsolationLevel.ReadCommitted, cancellationToken);
         await using (var lockCommand = new SqlCommand(acquireLockSql, connection, transaction))
         {
@@ -204,107 +140,18 @@ public sealed class RpoInitializationFileImporter(
         return item;
     }
 
-    private static async Task<DateOnly> MoveToResultsArrayAsync(JsonTextReader reader, CancellationToken cancellationToken)
-    {
-        DateOnly? exportDate = null;
-        while (await reader.ReadAsync(cancellationToken))
-        {
-            if (reader.TokenType != JsonToken.PropertyName)
-                continue;
-
-            var propertyName = Convert.ToString(reader.Value, CultureInfo.InvariantCulture);
-            if (propertyName == "exportDate")
-            {
-                if (!await reader.ReadAsync(cancellationToken) || reader.TokenType != JsonToken.String ||
-                    !DateOnly.TryParseExact(Convert.ToString(reader.Value, CultureInfo.InvariantCulture), "yyyy-MM-dd", CultureInfo.InvariantCulture, DateTimeStyles.None, out var parsedDate))
-                    throw new InvalidDataException("The exportDate property is missing or invalid.");
-                exportDate = parsedDate;
-            }
-            else if (propertyName == "results")
-            {
-                if (!await reader.ReadAsync(cancellationToken) || reader.TokenType != JsonToken.StartArray)
-                    throw new InvalidDataException("The results property is not a JSON array.");
-                return exportDate ?? throw new InvalidDataException("The exportDate property was not found before results.");
-            }
-        }
-
-        throw new InvalidDataException("The results array was not found.");
-    }
-
-    private static void ValidateResponseMetadata(ImportFileWorkItem file, long? contentLength, EntityTagHeaderValue? responseETag)
-    {
-        if (file.SizeBytes.HasValue && contentLength.HasValue && file.SizeBytes.Value != contentLength.Value)
-            throw new InvalidDataException($"Content length {contentLength.Value} does not match catalog size {file.SizeBytes.Value}.");
-        if (file.ETag is not null && responseETag is not null && !string.Equals(file.ETag, responseETag.ToString(), StringComparison.Ordinal))
-            throw new InvalidDataException($"Response ETag {responseETag} does not match catalog ETag {file.ETag}.");
-    }
-
-    private static async Task CreateRawBatchTableAsync(SqlConnection connection, CancellationToken cancellationToken)
+    private static async Task<bool> CompleteFileAsync(SqlConnection connection, ImportFileWorkItem file, long rowCount, CancellationToken cancellationToken)
     {
         const string sql = """
-            CREATE TABLE [#RawSourceRecordBatch]
-            (
-                [SourceEntityId] varchar(100) NOT NULL,
-                [JsonData] varchar(max) COLLATE Latin1_General_100_BIN2_UTF8 NOT NULL,
-                [ContentHash] binary(32) NOT NULL
-            );
-            """;
-        await using var command = new SqlCommand(sql, connection);
-        await command.ExecuteNonQueryAsync(cancellationToken);
-    }
-
-    private static async Task<int> WriteRawBatchAsync(SqlConnection connection, Guid fileId, IReadOnlyCollection<RawRecord> records, CancellationToken cancellationToken)
-    {
-        var table = new DataTable();
-        table.Columns.Add("SourceEntityId", typeof(string));
-        table.Columns.Add("JsonData", typeof(string));
-        table.Columns.Add("ContentHash", typeof(byte[]));
-        foreach (var record in records)
-            table.Rows.Add(record.SourceEntityId, record.JsonData, record.ContentHash);
-
-        using (var bulkCopy = new SqlBulkCopy(connection, SqlBulkCopyOptions.TableLock, null)
-        {
-            DestinationTableName = "#RawSourceRecordBatch",
-            BatchSize = records.Count,
-            BulkCopyTimeout = 0
-        })
-        {
-            bulkCopy.ColumnMappings.Add("SourceEntityId", "SourceEntityId");
-            bulkCopy.ColumnMappings.Add("JsonData", "JsonData");
-            bulkCopy.ColumnMappings.Add("ContentHash", "ContentHash");
-            await bulkCopy.WriteToServerAsync(table, cancellationToken);
-        }
-
-        const string mergeSql = """
-            INSERT INTO [raw].[SourceRecord]
-                ([SourceCode], [SourceEntityId], [JsonData], [ContentHash], [SourceModifiedAtUtc], [ImportFileId])
-            SELECT
-                'RPO', [batch].[SourceEntityId], [batch].[JsonData], [batch].[ContentHash], NULL, @ImportFileId
-            FROM [#RawSourceRecordBatch] AS [batch]
-            WHERE NOT EXISTS
-            (
-                SELECT 1
-                FROM [raw].[SourceRecord] AS [existing] WITH (UPDLOCK, HOLDLOCK)
-                WHERE [existing].[SourceCode] = 'RPO'
-                  AND [existing].[SourceEntityId] = [batch].[SourceEntityId]
-                  AND [existing].[ContentHash] = [batch].[ContentHash]
-            );
-            DECLARE @Inserted int = @@ROWCOUNT;
-            TRUNCATE TABLE [#RawSourceRecordBatch];
-            SELECT @Inserted;
-            """;
-        await using var command = new SqlCommand(mergeSql, connection) { CommandTimeout = 0 };
-        command.Parameters.AddWithValue("@ImportFileId", fileId);
-        return Convert.ToInt32(await command.ExecuteScalarAsync(cancellationToken), CultureInfo.InvariantCulture);
-    }
-
-    private async Task<bool> CompleteFileAsync(ImportFileWorkItem file, long rowCount, CancellationToken cancellationToken)
-    {
-        const string sql = """
+            SET XACT_ABORT ON;
+            BEGIN TRANSACTION;
+            IF (SELECT COUNT_BIG(*) FROM raw.SourceRecord WHERE ImportFileId = @FileId) <> @RowCount
+                THROW 51013, 'Unexpected number of initialization observations.', 1;
             UPDATE [etl].[ImportFile]
             SET [Status] = 'Imported', [ImportedAtUtc] = SYSUTCDATETIME(), [RowCount] = @RowCount, [ErrorMessage] = NULL
             WHERE [Id] = @FileId AND [Status] = 'Importing';
 
+            IF @@ROWCOUNT <> 1 THROW 51021, 'Initialization claim lost.', 1;
             DECLARE @Completed bit = 0;
             IF NOT EXISTS
             (
@@ -319,10 +166,9 @@ public sealed class RpoInitializationFileImporter(
                 WHERE [Id] = @BatchId AND [Status] = 'Started';
                 SET @Completed = 1;
             END;
+            COMMIT TRANSACTION;
             SELECT @Completed;
             """;
-        await using var connection = new SqlConnection(connectionString);
-        await connection.OpenAsync(cancellationToken);
         await using var command = new SqlCommand(sql, connection);
         command.Parameters.AddWithValue("@FileId", file.Id);
         command.Parameters.AddWithValue("@BatchId", file.BatchId);
@@ -330,15 +176,13 @@ public sealed class RpoInitializationFileImporter(
         return Convert.ToBoolean(await command.ExecuteScalarAsync(cancellationToken), CultureInfo.InvariantCulture);
     }
 
-    private async Task FailFileAsync(Guid fileId, Exception exception, CancellationToken cancellationToken)
+    private static async Task FailFileAsync(SqlConnection connection, Guid fileId, Exception exception, CancellationToken cancellationToken)
     {
         const string sql = """
             UPDATE [etl].[ImportFile]
             SET [Status] = 'Failed', [ErrorMessage] = LEFT(@ErrorMessage, 4000)
-            WHERE [Id] = @FileId;
+            WHERE [Id] = @FileId AND [Status] = 'Importing';
             """;
-        await using var connection = new SqlConnection(connectionString);
-        await connection.OpenAsync(cancellationToken);
         await using var command = new SqlCommand(sql, connection);
         command.Parameters.AddWithValue("@FileId", fileId);
         command.Parameters.AddWithValue("@ErrorMessage", exception.ToString());
@@ -356,6 +200,4 @@ public sealed class RpoInitializationFileImporter(
     }
 
     private sealed record ImportFileWorkItem(Guid Id, Guid BatchId, string RemoteKey, Uri RemoteUri, long? SizeBytes, string? ETag, DateOnly SnapshotDate);
-
-    private sealed record RawRecord(string SourceEntityId, string JsonData, byte[] ContentHash);
 }

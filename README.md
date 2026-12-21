@@ -29,10 +29,48 @@ After running `database/005_AddRpoCoreNormalization.sql`, the Worker normalizes 
 
 After running `database/007_AddLegalFormAndLifecycleNormalization.sql`, a second Worker normalization slice records source-attributed establishment and termination dates in `registry.SubjectLifecycle`, preserves legal-form history in `registry.SubjectLegalForm`, and reports malformed lifecycle dates or reversed lifecycle and legal-form dates without changing the raw source values.
 
+## Official snapshot and daily replay
+
+Use `scripts/New-RpoDatabase.ps1` for a **new** SQL Server database. It applies
+001–005, 007 and 008 with quoted identifiers enabled. Script 006 was a backfill
+for an older normalization run. For an existing development schema already at
+007, the revised 005 and 007 procedure definitions and 008 are required before
+using this importer.
+
+Build the solution. Set `ConnectionStrings__Registers` for the separate target,
+then use the one-shot Worker command with these positional arguments.
+
+```text
+dotnet <path-to-RpoHub.Worker.dll> sync <database> <snapshot-yyyy-MM-dd> <through-yyyy-MM-dd> <archive-directory|--remote>
+```
+
+The database name must match the connection. The command refuses the original
+`RegistersRpo2` database and runs without hosted services. Use a directory with
+`batch-init/`, `batch-daily/` and the acquisition `inventory.csv` (unquoted
+`key,bytes,sha256,etag,last_modified_utc,verified_utc,source_url`). Each local
+file is checked before use. Local mode has no HTTP fallback. Use `--remote`
+for the configured official catalog. A truncated listing stops the run.
+
+Use the same snapshot date on resume. The target is inclusive. Each daily
+file must immediately follow the last applied date. Raw identity is per file,
+source and entity. A daily file and its observations commit together only
+after staging the entire document. Both normalization stages must finish
+before `etl.ImportBatch.AppliedAtUtc` is set. Initialization `Completed` alone
+only indicates raw completion. After an interruption rerun the command
+against the same database. Check failed initialization attempts if the
+three-attempt limit is reached.
+
+For a focused SQL test, build Debug and create a fresh local database named
+`RpoHub_Test_<suffix>` with the script. Run
+`python tests/official_sync.py RpoHub_Test_<suffix>`. Optionally add
+`--archive <December-directory>` to exercise real reversal examples from the
+December 6–20, 2026 files. Tests write only to the named disposable database
+and temporary fixtures. They use Windows authentication and sqlcmd.
+
 ## First run
 
 1. Install the .NET 8 SDK and SQL Server.
-2. Run `database/001_CreateFoundation.sql` against a new database (recommended name: `RegistersRpo2`).
+2. Create a separate development database with the schema script above.
 3. Copy `src/RpoHub.Web/appsettings.Development.example.json` to `appsettings.Development.json` in both Web and Worker projects, and set the connection string.
 4. From this directory run:
 
@@ -52,8 +90,8 @@ The default official operational API base URL is configurable and currently set 
 
 ## Safe initialization rule
 
-The worker never assumes that missing ETL metadata means an empty database. Initial import is permitted only when both the ETL state and raw source tables are empty, or when an operator explicitly starts a new initialization batch. This prevents an accidental reload over existing data.
+The worker never assumes that missing ETL metadata means an empty database. Starting initialization requires both the batch and raw source tables to be empty. This prevents an accidental reload over existing data.
 
 ## Next vertical slice
 
-Normalize legal forms, establishment and termination dates, addresses, activities, and organization-unit relationships. The old `PgDumpImporter` project remains useful as a reference for sequential streaming, progress, cancellation, and bulk-copy patterns—not for its PostgreSQL COPY parser.
+Normalize addresses, activities, and organization-unit relationships. The old `PgDumpImporter` project remains useful as a reference for sequential streaming, progress, cancellation, and bulk-copy patterns—not for its PostgreSQL COPY parser.

@@ -3,6 +3,10 @@ SET XACT_ABORT ON;
 BEGIN TRY
 	BEGIN TRANSACTION;
 
+	-- Core can mark an unchanged observation complete for both stages.
+	IF COL_LENGTH(N'raw.SourceRecord', N'LegalLifecycleNormalizedAtUtc') IS NULL
+		ALTER TABLE [raw].[SourceRecord] ADD [LegalLifecycleNormalizedAtUtc] datetime2(3) NULL;
+
 	IF OBJECT_ID(N'[registry].[SubjectName]', N'U') IS NULL
 	BEGIN
 		CREATE TABLE [registry].[SubjectName]
@@ -131,6 +135,7 @@ AS
 BEGIN
 	SET NOCOUNT ON;
 	SET XACT_ABORT ON;
+	SET TRANSACTION ISOLATION LEVEL READ COMMITTED;
 
 	IF @BatchSize < 1 OR @BatchSize > 20000
 		THROW 51005, 'Batch size must be between 1 and 20000.', 1;
@@ -196,7 +201,7 @@ BEGIN
 			[raw].[SourceEntityId],
 			[raw].[JsonData],
 			[displayName].[NameValue]
-		FROM [raw].[SourceRecord] AS [raw] WITH (UPDLOCK, READPAST, ROWLOCK)
+		FROM [raw].[SourceRecord] AS [raw] WITH (UPDLOCK, ROWLOCK)
 		OUTER APPLY
 		(
 			SELECT TOP (1)
@@ -210,6 +215,8 @@ BEGIN
 		) AS [displayName]
 		WHERE [raw].[SourceCode] = 'RPO'
 		  AND [raw].[NormalizedAtUtc] IS NULL
+		  AND EXISTS (SELECT 1 FROM [etl].[ImportFile] f
+		              WHERE f.Id = [raw].[ImportFileId] AND f.Status = 'Imported')
 		ORDER BY [raw].[Id];
 
 		IF NOT EXISTS (SELECT 1 FROM [#Pending])
@@ -242,6 +249,40 @@ BEGIN
 			ON [source].[SourceCode] = 'RPO'
 		   AND [source].[SourceEntityId] = [pending].[SourceEntityId]
 		WHERE [source].[SubjectId] IS NOT NULL;
+
+		-- Before inserting new subjects, #SubjectMap only holds existing ones.
+		DECLARE @Repeated int = 0;
+		IF EXISTS (SELECT 1 FROM #SubjectMap)
+		BEGIN
+			-- A repeat advances the pointer without duplicating quality observations.
+			DECLARE @Unchanged TABLE (RawRecordId bigint PRIMARY KEY);
+			INSERT @Unchanged
+			SELECT m.RawRecordId
+			FROM #SubjectMap m
+			JOIN registry.SourceRecord s ON s.SourceCode = 'RPO' AND s.SourceEntityId = m.SourceEntityId
+			JOIN raw.SourceRecord previous ON previous.Id = s.CurrentRawRecordId
+			JOIN raw.SourceRecord incoming ON incoming.Id = m.RawRecordId
+			WHERE previous.ContentHash = incoming.ContentHash AND previous.LegalLifecycleNormalizedAtUtc IS NOT NULL;
+
+			UPDATE s SET CurrentRawRecordId = u.RawRecordId, IsCurrent = 1
+			FROM registry.SourceRecord s
+			JOIN #SubjectMap m ON m.SourceEntityId = s.SourceEntityId
+			JOIN @Unchanged u ON u.RawRecordId = m.RawRecordId
+			WHERE s.SourceCode = 'RPO';
+
+			UPDATE r SET NormalizedAtUtc = SYSUTCDATETIME(), LegalLifecycleNormalizedAtUtc = SYSUTCDATETIME()
+			FROM raw.SourceRecord r JOIN @Unchanged u ON u.RawRecordId = r.Id;
+			SET @Repeated = @@ROWCOUNT;
+			DELETE m FROM #SubjectMap m JOIN @Unchanged u ON u.RawRecordId = m.RawRecordId;
+			DELETE p FROM #Pending p JOIN @Unchanged u ON u.RawRecordId = p.RawRecordId;
+
+			-- Replace only the changed subjects' RPO projections. Each entity
+			-- carries its complete source history, including corrected intervals.
+			DELETE i FROM registry.SubjectIdentifier i JOIN #SubjectMap m ON m.SubjectId = i.SubjectId
+			WHERE i.SourceCode = 'RPO' AND i.IdentifierTypeCode = 'ICO';
+			DELETE n FROM registry.SubjectName n JOIN #SubjectMap m ON m.SubjectId = n.SubjectId
+			WHERE n.SourceCode = 'RPO';
+		END;
 
 		MERGE [registry].[Subject] AS [target]
 		USING
@@ -293,7 +334,7 @@ BEGIN
 			ON [mapped].[SubjectId] = [subject].[Id]
 		INNER JOIN [#Pending] AS [pending]
 			ON [pending].[RawRecordId] = [mapped].[RawRecordId]
-		WHERE [pending].[DisplayName] IS NOT NULL;
+		WHERE [pending].[DisplayName] IS NOT NULL OR [subject].[DisplayName] IS NOT NULL;
 
 		INSERT INTO [registry].[SubjectIdentifier]
 			([SubjectId], [IdentifierTypeCode], [IdentifierValue], [SourceCode], [ValidFrom], [ValidTo], [IsVerified])
@@ -568,7 +609,7 @@ BEGIN
 		INNER JOIN [#Pending] AS [pending]
 			ON [pending].[RawRecordId] = [raw].[Id];
 
-		SET @NormalizedRecords = @@ROWCOUNT;
+		SET @NormalizedRecords = @@ROWCOUNT + @Repeated;
 
 		COMMIT TRANSACTION;
 

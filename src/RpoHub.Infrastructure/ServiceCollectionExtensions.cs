@@ -1,3 +1,4 @@
+using Microsoft.Extensions.Options;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using RpoHub.Application;
@@ -6,14 +7,20 @@ namespace RpoHub.Infrastructure;
 
 public static class ServiceCollectionExtensions
 {
-    public static IServiceCollection AddRpoHubInfrastructure(this IServiceCollection services, IConfiguration configuration)
+    public static IServiceCollection AddRpoHubInfrastructure(this IServiceCollection services, IConfiguration configuration, LocalRpoArchive? archive = null)
     {
         services.Configure<RpoOptions>(configuration.GetSection(RpoOptions.SectionName));
         services.AddHttpClient<IRpoApiClient, RpoApiClient>((provider, client) =>
-            client.BaseAddress = provider.GetRequiredService<Microsoft.Extensions.Options.IOptions<RpoOptions>>().Value.ApiBaseUrl);
-        services.AddHttpClient<IRpoExportCatalog, RpoExportCatalog>((provider, client) =>
-            client.BaseAddress = provider.GetRequiredService<Microsoft.Extensions.Options.IOptions<RpoOptions>>().Value.ExportBaseUrl);
-        services.AddHttpClient("RpoPayload", client => client.Timeout = Timeout.InfiniteTimeSpan);
+            client.BaseAddress = provider.GetRequiredService<IOptions<RpoOptions>>().Value.ApiBaseUrl);
+        var payload = services.AddHttpClient("RpoPayload", client => client.Timeout = Timeout.InfiniteTimeSpan);
+        if (archive is null)
+            services.AddHttpClient<IRpoExportCatalog, RpoExportCatalog>((provider, client) =>
+                client.BaseAddress = provider.GetRequiredService<IOptions<RpoOptions>>().Value.ExportBaseUrl);
+        else
+        {
+            services.AddSingleton<IRpoExportCatalog>(archive);
+            payload.ConfigurePrimaryHttpMessageHandler(() => new LocalRpoArchive.Handler(archive));
+        }
 
         var connectionString = configuration.GetConnectionString("Registers")
             ?? throw new InvalidOperationException("ConnectionStrings:Registers is required.");
@@ -29,6 +36,8 @@ public static class ServiceCollectionExtensions
                 provider.GetRequiredService<IHttpClientFactory>().CreateClient("RpoPayload"),
                 connectionString,
                 provider.GetRequiredService<Microsoft.Extensions.Logging.ILogger<RpoInitializationFileImporter>>()));
+        services.AddTransient(provider => ActivatorUtilities.CreateInstance<RpoSynchronization>(
+            provider, connectionString, provider.GetRequiredService<IOptions<RpoOptions>>().Value.NormalizationBatchSize));
         return services;
     }
 }
