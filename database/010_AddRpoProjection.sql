@@ -183,12 +183,18 @@ BEGIN
     BEGIN
         IF @file IS NULL
         BEGIN
-            IF EXISTS (
-                SELECT 1 FROM registry.SourceRecord s
-                LEFT JOIN registry.RpoProjection p ON p.SourceCode=s.SourceCode AND p.SourceEntityId=s.SourceEntityId
-                WHERE s.SourceCode='RPO' AND (s.IsCurrent=0 OR s.SubjectId IS NULL OR p.ProjectionId IS NULL
-                    OR p.ProjectedRawRecordId<>s.CurrentRawRecordId OR p.SchemaVersion<>1)
-            ) THROW 51210, 'Incomplete baseline projection.', 1;
+            -- Coverage normally has zero mismatches. A row goal previously
+            -- chose a nested loop that scanned the projection for every mapping.
+            -- Aggregate over a hash join to read each input once.
+            DECLARE @mismatches bigint;
+            SELECT @mismatches=COUNT_BIG(*)
+            FROM registry.SourceRecord s
+            LEFT JOIN registry.RpoProjection p
+                ON p.SourceCode=s.SourceCode AND p.SourceEntityId=s.SourceEntityId
+            WHERE s.SourceCode='RPO' AND (s.IsCurrent=0 OR s.SubjectId IS NULL OR p.ProjectionId IS NULL
+                OR p.ProjectedRawRecordId<>s.CurrentRawRecordId OR p.SchemaVersion<>1)
+            OPTION (HASH JOIN, MAXDOP 2);
+            IF @mismatches<>0 THROW 51210, 'Incomplete baseline projection.', 1;
         END
         ELSE IF (SELECT COUNT_BIG(*) FROM raw.SourceRecord r
                  JOIN registry.SourceRecord s ON s.SourceCode=r.SourceCode AND s.SourceEntityId=r.SourceEntityId
