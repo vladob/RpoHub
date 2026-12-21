@@ -22,6 +22,7 @@ parser.add_argument("--archive", type=Path, help="Optional verified December arc
 parser.add_argument("--configuration", choices=["Debug", "Release"], default="Debug")
 parser.add_argument("--worker", type=Path, help="Override the local worker DLL for isolated builds")
 parser.add_argument("--measure-daily", action="store_true", help="Run only a synthetic daily timing workload")
+parser.add_argument("--party", action="store_true", help="Exercise migration 012 party extraction and rollback")
 args = parser.parse_args()
 worker = args.worker.resolve() if args.worker else root / "src/RpoHub.Worker/bin" / args.configuration / "net8.0/RpoHub.Worker.dll"
 db = args.database
@@ -215,6 +216,20 @@ with tempfile.TemporaryDirectory() as tmp:
                                                 {"validFrom": "2020-03-04", "validTo": "2020-03-04"}])
     b.update(addresses=[dict(address, validTo="2026-12-06")])
     new.update(addresses=[{"street": "Removed"}])
+    if args.party:
+        person = {"givenNames": ["A", "A"], "familyNames": ["B"], "givenFamilyNames": ["C"],
+                  "formatedName": "A B", "prefixes": [{"code": "001", "codelistCode": "TIT", "value": "Dr."}],
+                  "postfixes": [{"code": "", "codelistCode": "CL000063", "value": "X"}]}
+        party = {"personName": person, "fullName": "Related organization", "identifier": "00001234",
+                 "validFrom": "2021-01-02", "validTo": "2019-01-01",
+                 "establishment": "2021-01-02", "termination": "invalid",
+                 "stakeholderType": {"code": "2", "codelistCode": "CL010113", "value": "Body"},
+                 "statutoryBodyMember": {"value": "Member"},
+                 "address": dict(address, postalCodes=["00001", "00001"])}
+        a.update(statutoryBodies=[party, party], stakeholders=[
+            {"stakeholderType": {"code": "2", "codelistCode": "CL010109", "value": "Owner"}}])
+        b.update(stakeholders=[{"address": {"postalCodes": ["00002"], "validTo": "2026-12-06"},
+                                "fullName": "Changed", "validTo": "2026-12-06"}])
     part = "init_2026-12-05_001.json.gz"
     pack(folder, "batch-init/init_2026-12-05_list.txt", (part + "\n").encode())
     pack(folder, "batch-init/" + part, json.dumps({"exportDate": "2026-12-05", "results": [a]}).encode())
@@ -230,6 +245,10 @@ with tempfile.TemporaryDirectory() as tmp:
                 rows.append({"id": 800000000+n, "establishment": "2021-01-01",
                              "fullNames": [item(f"Fixture {n}")], "sourceRegister": register,
                              "addresses": [dict(address, street=f"Road {revision}", postalCodes=["00001"])]})
+                if args.party:
+                    rows[-1].update(
+                        statutoryBodies=[dict(party, address={"street": f"Road {revision}", "postalCodes": ["00001"]})],
+                        stakeholders=[{"identifier": "00001234", "fullName": "Related organization"}])
             daily(day, rows)
         run(6)
         start = time.perf_counter()
@@ -285,6 +304,36 @@ with tempfile.TemporaryDirectory() as tmp:
 
     check_projection_a()
     print("PASS independent collections, duplicate occurrences, sparse, long text and exact endpoints")
+
+    def check_party_a():
+        check(f"""(SELECT COUNT(*) FROM registry.RpoPartyOccurrence WHERE ProjectionId={pid})=3
+            AND (SELECT COUNT(*) FROM registry.RpoPartyOccurrence WHERE ProjectionId={pid} AND RoleKind=1
+                AND RelationshipTypeListCode='CL010113' AND RelationshipTypeCode='2' AND MemberFunctionLabel='Member'
+                AND MemberFunctionCode IS NULL AND RelatedIdentifier='00001234' AND FullName='Related organization'
+                AND FormattedPersonName='A B' AND HasPersonName=1 AND EstablishedOn='20210102'
+                AND ValidFrom='20210102' AND ValidTo='20190101' AND TerminatedOn IS NULL AND TerminatedOnInvalid=1)=2
+            AND EXISTS(SELECT 1 FROM registry.RpoPartyOccurrence o WHERE ProjectionId={pid} AND RoleKind=2
+                AND RelationshipTypeListCode='CL010109' AND RelationshipTypeCode='2'
+                AND NOT EXISTS(SELECT 1 FROM registry.RpoPartyAddress a WHERE a.PartyOccurrenceId=o.PartyOccurrenceId))
+            AND (SELECT COUNT(*) FROM registry.RpoNamePart n JOIN registry.RpoPartyOccurrence o
+                 ON o.PartyOccurrenceId=n.PartyOccurrenceId WHERE o.ProjectionId={pid})=12
+            AND (SELECT COUNT(*) FROM registry.RpoPartyAddress a JOIN registry.RpoPartyOccurrence o
+                 ON o.PartyOccurrenceId=a.PartyOccurrenceId WHERE o.ProjectionId={pid} AND LEN(Street)=4105
+                 AND MunicipalityCode='0007' AND RegNumberText='0' AND BuildingIndex='0008')=2
+            AND (SELECT COUNT(*) FROM registry.RpoPartyPostalCode c JOIN registry.RpoPartyOccurrence o
+                 ON o.PartyOccurrenceId=c.PartyOccurrenceId WHERE o.ProjectionId={pid} AND PostalCode='00001')=4
+            AND EXISTS(SELECT 1 FROM registry.RpoPartyCoverage c JOIN registry.RpoProjection p
+                 ON p.ProjectionId=c.ProjectionId AND c.ProjectedRawRecordId=p.ProjectedRawRecordId
+                 WHERE p.ProjectionId={pid})""")
+
+    if args.party:
+        check_party_a()
+        sql("""DECLARE @rows int,@done bit;
+            EXEC etl.BackfillRpoPartyChunk @ChunkSize=1,@Projected=@rows OUTPUT,@Complete=@done OUTPUT;
+            IF @done<>0 OR @rows<>0 THROW 51390,'Expected bounded key walk over current markers',1;
+            EXEC etl.BackfillRpoPartyChunk @ChunkSize=1,@Projected=@rows OUTPUT,@Complete=@done OUTPUT;
+            IF @done<>1 OR @rows<>0 THROW 51390,'Expected Ready on resume',1;""")
+        print("PASS party full fields, independent role and name ordinals, validity and bounded resume")
 
     # Independent calls must ignore even a manually exposed incomplete row.
     sql("""BEGIN TRANSACTION;
@@ -365,6 +414,15 @@ with tempfile.TemporaryDirectory() as tmp:
     # Staged raw data must suffice even with the package now offline.
     (folder / "batch-daily/actual_2026-12-07.json.gz").unlink()
     # A failed child replacement must leave the preceding projection intact.
+    if args.party:
+        sql("""EXEC('CREATE TRIGGER FailParty ON registry.RpoPartyPostalCode AFTER INSERT AS
+            THROW 51391, ''Test party rollback'', 1;')""")
+        run(7, "Test party rollback")
+        sql("DROP TRIGGER registry.FailParty")
+        check_party_a()
+        check(f"""EXISTS(SELECT 1 FROM registry.RpoProjection WHERE ProjectionId={pid} AND ProjectedRawRecordId={day6})
+            AND EXISTS(SELECT 1 FROM etl.ImportBatch WHERE SnapshotDate='20261207' AND AppliedAtUtc IS NULL)""")
+        print("PASS party write rollback preserves both extension and base pointer")
     sql("""EXEC('CREATE TRIGGER FailProjection ON registry.RpoSeatAddress AFTER INSERT AS
         THROW 51132, ''Test projection rollback'', 1;')""")
     run(7, "Test projection rollback")
@@ -383,6 +441,12 @@ with tempfile.TemporaryDirectory() as tmp:
         WHERE s.Status='Building' AND s.AfterSourceEntityId IS NOT NULL AND b.SnapshotDate='20261206')
         AND EXISTS(SELECT 1 FROM etl.ImportBatch WHERE SnapshotDate='20261207' AND AppliedAtUtc IS NULL)""")
     assert "Projected 0 records" in run(7)
+    if args.party:
+        check(f"""(SELECT COUNT(*) FROM registry.RpoPartyOccurrence WHERE ProjectionId={pid})=1
+            AND EXISTS(SELECT 1 FROM registry.RpoPartyOccurrence o JOIN registry.RpoPartyAddress a
+                ON a.PartyOccurrenceId=o.PartyOccurrenceId JOIN registry.RpoPartyPostalCode c
+                ON c.PartyOccurrenceId=a.PartyOccurrenceId WHERE o.ProjectionId={pid} AND o.ValidTo='20261206'
+                AND a.ValidTo='20261206' AND c.PostalCode='00002' AND o.FullName='Changed')""")
     check(f"""EXISTS(SELECT 1 FROM registry.RpoSeatAddress WHERE ProjectionId={pid} AND ValidTo='20261206')
         AND NOT EXISTS(SELECT 1 FROM registry.RpoSeatPostalCode WHERE ProjectionId={pid})
         AND NOT EXISTS(SELECT 1 FROM registry.RpoRegistrationOffice WHERE ProjectionId={pid})
@@ -403,6 +467,9 @@ with tempfile.TemporaryDirectory() as tmp:
     print("PASS lifecycle interruption/restart without package, sparse fields and closed intervals")
 
     run(8)
+    if args.party:
+        check_party_a()
+        print("PASS party role removal, corrected periods, offline retry and A to B to A")
     check(f"""(SELECT COUNT(*) FROM raw.SourceRecord WHERE SourceEntityId='900000001')=4
         AND (SELECT COUNT(DISTINCT ContentHash) FROM raw.SourceRecord WHERE SourceEntityId='900000001')=2
         AND EXISTS(SELECT 1 FROM registry.Subject s JOIN registry.SourceRecord m ON m.SubjectId=s.Id
