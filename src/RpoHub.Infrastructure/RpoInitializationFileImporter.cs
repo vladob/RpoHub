@@ -30,15 +30,51 @@ public sealed class RpoInitializationFileImporter(
 
     public async Task<InitializationFileImportResult> ImportNextAsync(Guid batchId, CancellationToken cancellationToken)
     {
-        // Hold ownership until file completion, including across chunk commits.
-        // Closing the physical session releases the lock even after a crash.
-        await using var connection = new SqlConnection(new SqlConnectionStringBuilder(connectionString)
-            { Pooling = false, ConnectRetryCount = 0 }.ConnectionString);
-        await connection.OpenAsync(cancellationToken);
-        var file = await ClaimNextFileAsync(connection, batchId, cancellationToken);
-        if (file is null)
-            return new InitializationFileImportResult(null, null, 0, 0, "NoPendingFiles", await IsBatchCompleteAsync(batchId, cancellationToken));
+        const int maxTries = 4;
+        for (var attempt = 1; ; attempt++)
+        {
+            // The unpooled session owns the claim across chunk commits. Dispose
+            // it before waiting so another process can make progress.
+            string contention;
+            await using (var connection = new SqlConnection(new SqlConnectionStringBuilder(connectionString)
+                { Pooling = false, ConnectRetryCount = 0 }.ConnectionString))
+            {
+                await connection.OpenAsync(cancellationToken);
+                Claim claim;
+                try
+                {
+                    claim = await ClaimNextFileAsync(connection, batchId, cancellationToken);
+                }
+                catch (SqlException error) when (error.Number == 1222)
+                {
+                    claim = new Claim("ClaimBusy", BusyReason: "SQL lock timeout (1222)");
+                }
 
+                if (claim.File is { } file)
+                    return await ImportClaimedAsync(connection, file, cancellationToken);
+                if (claim.BusyReason is null)
+                {
+                    logger.LogInformation("Initialization {BatchId}: {Status}.", batchId, claim.Status);
+                    return new InitializationFileImportResult(null, null, 0, 0, claim.Status, claim.Status == "Completed");
+                }
+                contention = claim.BusyReason;
+            }
+
+            if (attempt == maxTries)
+            {
+                logger.LogWarning("Initialization {BatchId}: ClaimBusy after {Count} tries. {Reason}.", batchId, attempt, contention);
+                return new InitializationFileImportResult(null, null, 0, 0, "ClaimBusy", false);
+            }
+            var delay = 250 << (attempt - 1);
+            logger.LogWarning("Initialization {BatchId}: {Reason} on claim {Attempt}/{Limit}. Retrying in {Delay} ms.",
+                batchId, contention, attempt, maxTries, delay);
+            await Task.Delay(delay, cancellationToken);
+        }
+    }
+
+    private async Task<InitializationFileImportResult> ImportClaimedAsync(
+        SqlConnection connection, ImportFileWorkItem file, CancellationToken cancellationToken)
+    {
         long rowsRead = 0;
         long rowsInserted = 0;
         try
@@ -59,7 +95,9 @@ public sealed class RpoInitializationFileImporter(
         }
     }
 
-    private static async Task<ImportFileWorkItem?> ClaimNextFileAsync(SqlConnection connection, Guid batchId, CancellationToken cancellationToken)
+    private sealed record Claim(string Status, ImportFileWorkItem? File = null, string? BusyReason = null);
+
+    private async Task<Claim> ClaimNextFileAsync(SqlConnection connection, Guid batchId, CancellationToken cancellationToken)
     {
         const string acquireLockSql = """
             DECLARE @LockResult int;
@@ -67,13 +105,14 @@ public sealed class RpoInitializationFileImporter(
                 @Resource = N'RpoHub:RPO:InitializationFileClaim',
                 @LockMode = N'Exclusive',
                 @LockOwner = N'Session',
-                @LockTimeout = 0;
+                @LockTimeout = 300;
+            SET LOCK_TIMEOUT 300;
             SELECT @LockResult;
             """;
         const string selectSql = """
             SELECT TOP (1)
                 [file].[Id], [file].[RemoteKey], [file].[RemoteUri], [file].[SizeBytes], [file].[ETag], [batch].[SnapshotDate]
-            FROM [etl].[ImportFile] AS [file] WITH (UPDLOCK, READPAST, ROWLOCK)
+            FROM [etl].[ImportFile] AS [file] WITH (UPDLOCK, ROWLOCK)
             INNER JOIN [etl].[ImportBatch] AS [batch] ON [batch].[Id] = [file].[ImportBatchId]
             WHERE [file].[ImportBatchId] = @BatchId
               AND [batch].[Status] = 'Started'
@@ -91,6 +130,7 @@ public sealed class RpoInitializationFileImporter(
                 [ErrorMessage] = NULL
             WHERE [Id] = @FileId
               AND [Status] IN ('Discovered', 'Failed', 'Importing');
+            SET LOCK_TIMEOUT -1;
             """;
 
         await using var transaction = (SqlTransaction)await connection.BeginTransactionAsync(IsolationLevel.ReadCommitted, cancellationToken);
@@ -100,7 +140,8 @@ public sealed class RpoInitializationFileImporter(
             if (lockResult < 0)
             {
                 await transaction.RollbackAsync(cancellationToken);
-                return null;
+                if (lockResult == -1) return new Claim("ClaimBusy", BusyReason: "Application lock timeout (-1)");
+                throw new InvalidOperationException($"Initialization {batchId} sp_getapplock failed with code {lockResult}.");
             }
         }
 
@@ -124,8 +165,35 @@ public sealed class RpoInitializationFileImporter(
 
         if (item is null)
         {
+            const string diagnoseSql = """
+                SELECT b.Status, f.RemoteKey, f.AttemptCount
+                FROM etl.ImportBatch b
+                OUTER APPLY (
+                    SELECT TOP (1) RemoteKey, AttemptCount FROM etl.ImportFile
+                    WHERE ImportBatchId = b.Id AND BatchKind = 'Initialization'
+                      AND RemoteKey LIKE '%.json.gz' AND Status IN ('Failed','Discovered') AND AttemptCount >= 3
+                    ORDER BY RemoteKey
+                ) f
+                WHERE b.Id = @BatchId;
+                """;
+            await using var diagnose = new SqlCommand(diagnoseSql, connection, transaction);
+            diagnose.Parameters.AddWithValue("@BatchId", batchId);
+            var outcome = "NoPendingFiles";
+            await using (var reader = await diagnose.ExecuteReaderAsync(cancellationToken))
+            {
+                if (await reader.ReadAsync(cancellationToken))
+                {
+                    if (reader.GetString(0) == "Completed") outcome = "Completed";
+                    else if (reader.GetString(0) == "Started" && !reader.IsDBNull(1))
+                    {
+                        logger.LogError("Initialization {BatchId}: {Key} exhausted {Attempts} attempts.",
+                            batchId, reader.GetString(1), reader.GetInt32(2));
+                        outcome = "AttemptsExhausted";
+                    }
+                }
+            }
             await transaction.CommitAsync(cancellationToken);
-            return null;
+            return new Claim(outcome);
         }
 
         await using var claimCommand = new SqlCommand(claimSql, connection, transaction);
@@ -133,11 +201,11 @@ public sealed class RpoInitializationFileImporter(
         if (await claimCommand.ExecuteNonQueryAsync(cancellationToken) != 1)
         {
             await transaction.RollbackAsync(cancellationToken);
-            return null;
+            throw new InvalidOperationException($"Initialization {batchId} lost claim for {item.RemoteKey}.");
         }
 
         await transaction.CommitAsync(cancellationToken);
-        return item;
+        return new Claim("Claimed", item);
     }
 
     private static async Task<bool> CompleteFileAsync(SqlConnection connection, ImportFileWorkItem file, long rowCount, CancellationToken cancellationToken)
@@ -187,16 +255,6 @@ public sealed class RpoInitializationFileImporter(
         command.Parameters.AddWithValue("@FileId", fileId);
         command.Parameters.AddWithValue("@ErrorMessage", exception.ToString());
         await command.ExecuteNonQueryAsync(cancellationToken);
-    }
-
-    private async Task<bool> IsBatchCompleteAsync(Guid batchId, CancellationToken cancellationToken)
-    {
-        const string sql = "SELECT CAST(CASE WHEN [Status] = 'Completed' THEN 1 ELSE 0 END AS bit) FROM [etl].[ImportBatch] WHERE [Id] = @BatchId;";
-        await using var connection = new SqlConnection(connectionString);
-        await connection.OpenAsync(cancellationToken);
-        await using var command = new SqlCommand(sql, connection);
-        command.Parameters.AddWithValue("@BatchId", batchId);
-        return await command.ExecuteScalarAsync(cancellationToken) is true;
     }
 
     private sealed record ImportFileWorkItem(Guid Id, Guid BatchId, string RemoteKey, Uri RemoteUri, long? SizeBytes, string? ETag, DateOnly SnapshotDate);

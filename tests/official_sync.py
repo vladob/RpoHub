@@ -1,6 +1,7 @@
 """Run against a fresh RpoHub_Test_* schema. No live catalog or hosted workers."""
 import argparse
 import collections
+from contextlib import contextmanager
 import csv
 import gzip
 import hashlib
@@ -12,12 +13,15 @@ import re
 import subprocess
 import tempfile
 import threading
+import time
 
 root = Path(__file__).resolve().parents[1]
 parser = argparse.ArgumentParser()
 parser.add_argument("database")
 parser.add_argument("--archive", type=Path, help="Optional verified December archive for real reversal fixtures")
+parser.add_argument("--configuration", choices=["Debug", "Release"], default="Debug")
 args = parser.parse_args()
+worker = root / "src/RpoHub.Worker/bin" / args.configuration / "net8.0/RpoHub.Worker.dll"
 db = args.database
 if not re.fullmatch(r"RpoHub_Test_[A-Za-z0-9_]+", db):
     raise ValueError("Use a new disposable RpoHub_Test_* database")
@@ -55,18 +59,79 @@ def daily(day, records, export=None):
     pack(folder, f"batch-daily/actual_2026-12-{day:02}.json.gz", json.dumps(body).encode())
 
 
-def run(day, failure=None, remote=None):
+@contextmanager
+def hold_lock(resource, row=False):
+    # A separate sqlcmd session holds the lock until we close its input.
+    with subprocess.Popen(["sqlcmd", "-S", server, "-E", "-I", "-b", "-d", db],
+                          stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT) as proc:
+        lock = "BEGIN TRAN; SELECT Id FROM etl.ImportFile WITH (UPDLOCK,ROWLOCK) WHERE RemoteKey LIKE '%.json.gz';" if row else ""
+        proc.stdin.write(f"""{lock}
+EXEC sys.sp_getapplock @Resource='{resource}', @LockMode='Exclusive', @LockOwner='Session', @LockTimeout=0;
+GO
+""".encode())
+        proc.stdin.flush()
+        try:
+            for _ in range(20):
+                if sql(f"SELECT APPLOCK_TEST('public','{resource}','Exclusive','Session')") == "0":
+                    break
+                time.sleep(0.1)
+            else:
+                raise RuntimeError("Failed to hold fixture lock")
+            yield proc.stdin.close
+        finally:
+            proc.stdin.close()
+            proc.wait(timeout=10)
+
+
+def scheduled(remote, failure=None):
+    before = set(folder.glob("*.log"))
+    result = subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-File",
+                             str(root / "scripts/Invoke-RpoDailySync.ps1"), "-Database", db,
+                             "-WorkerDirectory", str(worker.parent), "-Snapshot", "2026-12-05",
+                             "-LogDirectory", str(folder)], cwd=folder, capture_output=True, timeout=90,
+                            env=dict(env, Rpo__ExportBaseUrl=remote, ConnectionStrings__Registers=""))
+    logs = set(folder.glob("*.log")) - before
+    if len(logs) != 1:
+        raise AssertionError(result.stderr)
+    output = logs.pop().read_text(encoding="utf-8-sig")
+    if result.returncode != int(bool(failure)) or f"exit={result.returncode}" not in output or (
+            failure and failure not in output):
+        raise AssertionError(output[-2400:])
+    return output
+
+
+def run(day, failure=None, remote=None, unlock=None):
     with (folder / "inventory.csv").open("w", newline="") as stream:
         writer = csv.writer(stream)
         writer.writerow("key,bytes,sha256,etag,last_modified_utc,verified_utc,source_url".split(","))
         writer.writerows(inventory.values())
-    result = subprocess.run(["dotnet", str(root / "src/RpoHub.Worker/bin/Debug/net8.0/RpoHub.Worker.dll"),
-                             "sync", db, "2026-12-05", f"2026-12-{day:02}", "--remote" if remote else str(folder)],
-                            cwd=folder, env=dict(env, Rpo__ExportBaseUrl=remote) if remote else env,
-                            capture_output=True, timeout=90)
-    output = (result.stdout + result.stderr).decode(errors="replace")
+    args_sync = ["dotnet", str(worker), "sync", db, "2026-12-05", f"2026-12-{day:02}", "--remote" if remote else str(folder)]
+    with subprocess.Popen(args_sync, cwd=folder, env=dict(env, Rpo__ExportBaseUrl=remote) if remote else env,
+                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT) as result:
+        lines = []
+
+        def collect():
+            for line in result.stdout:
+                lines.append(line)
+                if unlock and b"Retrying in" in line:
+                    unlock()
+
+        reader = threading.Thread(target=collect)
+        reader.start()
+        try:
+            result.wait(timeout=90)
+        except subprocess.TimeoutExpired:
+            result.kill()
+            raise
+        finally:
+            reader.join()
+        output = b"".join(lines).decode(errors="replace")
     if (failure and (result.returncode != 1 or failure not in output)) or (not failure and result.returncode):
         raise AssertionError(output[-3600:])
+    return output
+
+
+requested = []
 
 
 class FixtureServer(http.server.BaseHTTPRequestHandler):
@@ -78,6 +143,7 @@ class FixtureServer(http.server.BaseHTTPRequestHandler):
             body = f"<ListBucketResult><IsTruncated>false</IsTruncated>{listing}</ListBucketResult>".encode()
             self.send_response(200)
         elif key in inventory:
+            requested.append(key)
             body = (folder / key).read_bytes()
             self.send_response(200)
             self.send_header("ETag", '"' + inventory[key][3] + '"')
@@ -136,6 +202,7 @@ def actual_samples(archive):
 check("NOT EXISTS (SELECT 1 FROM etl.ImportBatch) AND NOT EXISTS (SELECT 1 FROM raw.SourceRecord)")
 with tempfile.TemporaryDirectory() as tmp:
     folder = Path(tmp)
+    scheduled("http://127.0.0.1:1/", "already applied initialization")
     part = "init_2026-12-05_001.json.gz"
     pack(folder, "batch-init/init_2026-12-05_list.txt", (part + "\n").encode())
     pack(folder, "batch-init/" + part, json.dumps({"exportDate": "2026-12-05", "results": [a]}).encode())
@@ -145,7 +212,20 @@ with tempfile.TemporaryDirectory() as tmp:
     run(5, "Test file interruption")
     check("(SELECT COUNT(*) FROM raw.SourceRecord)=1 AND NOT EXISTS(SELECT 1 FROM registry.Subject)")
     sql("DROP TRIGGER etl.FailCompletion")
-    run(5)
+    sql("UPDATE etl.ImportFile SET AttemptCount=3,Status='Failed' WHERE RemoteKey LIKE '%.json.gz'")
+    run(5, "AttemptsExhausted")
+    sql("UPDATE etl.ImportFile SET AttemptCount=1,Status='Skipped' WHERE RemoteKey LIKE '%.json.gz'")
+    run(5, "NoPendingFiles")
+    sql("UPDATE etl.ImportFile SET Status='Failed' WHERE RemoteKey LIKE '%.json.gz'")
+    with hold_lock("RpoHub:RPO:InitializationFileClaim"):
+        log = run(5, "ClaimBusy")
+        assert log.count("Retrying in") == 3 and "Application lock timeout" in log
+    check("EXISTS(SELECT 1 FROM etl.ImportFile WHERE Status='Failed' AND AttemptCount=1)")
+    with hold_lock("RpoHub:Fixture:Row", row=True) as release:
+        log = run(5, unlock=release)
+        assert "SQL lock timeout" in log and "Retrying in" in log
+    check("EXISTS(SELECT 1 FROM etl.ImportFile WHERE Status='Imported' AND AttemptCount=2)")
+    print("PASS exhaustion, no work, bounded application lock contention and transient row lock recovery")
     check("(SELECT COUNT(*) FROM raw.SourceRecord)=1")
     subject = sql("SELECT SubjectId FROM registry.SourceRecord WHERE SourceEntityId='900000001'")
     if not re.fullmatch("[0-9a-fA-F-]{36}", subject):
@@ -263,3 +343,35 @@ with tempfile.TemporaryDirectory() as tmp:
              AND b.Id>a.Id AND b.ContentHash<>a.ContentHash WHERE a.SourceEntityId=r.SourceEntityId
              AND a.ContentHash=r.ContentHash AND b.Id<r.Id))=17""")
         print(f"PASS {observations} real observations from December reversions, daily checkpoints and replay")
+
+    with http.server.HTTPServer(("127.0.0.1", 0), FixtureServer) as http_fixture:
+        thread = threading.Thread(target=http_fixture.serve_forever, daemon=True)
+        thread.start()
+        remote = f"http://127.0.0.1:{http_fixture.server_port}/"
+        try:
+            last = 20 if samples else 8
+            with hold_lock("RpoHub:RPO:Sync"):
+                scheduled(remote, "Another synchronization is active")
+            daily(last + 2, [a])
+            scheduled(remote, "Missing consecutive daily")
+            check(f"(SELECT MAX(SnapshotDate) FROM etl.ImportBatch)='202612{last:02}'")
+            daily(last + 1, [b])
+            sql("EXEC('CREATE TRIGGER FailAgain ON registry.SubjectLifecycle AFTER UPDATE AS THROW 51111, ''Test restart'', 1;')")
+            scheduled(remote, "Test restart")
+            sql("DROP TRIGGER registry.FailAgain")
+            requested.clear()
+            scheduled(remote)
+            assert requested == [f"batch-daily/actual_2026-12-{last+2:02}.json.gz"]
+            requested.clear()
+            assert "No new daily exports" in scheduled(remote) and not requested
+            check(f"(SELECT MAX(SnapshotDate) FROM etl.ImportBatch WHERE AppliedAtUtc IS NOT NULL)='202612{last+2:02}'")
+            del inventory[f"batch-daily/actual_2026-12-{last+2:02}.json.gz"]
+            scheduled(remote, "before checkpoint")
+            pack(folder, "batch-daily/unexpected.json.gz", b"{}")
+            scheduled(remote, "Unexpected daily package name")
+            inventory.clear()
+            scheduled(remote, "Empty daily catalog")
+        finally:
+            http_fixture.shutdown()
+            thread.join()
+    print("PASS baseline guard, scheduled latest, overlap, gap, resume, no repeat payload, stale/malformed/empty catalog and exit logs")

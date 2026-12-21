@@ -16,7 +16,7 @@ public sealed class InitializationImportWorker(
             try
             {
                 var result = await importer.ImportNextStartedBatchAsync(stoppingToken);
-                if (result is null || result.Status == "NoPendingFiles")
+                if (result?.FileId is null)
                 {
                     await Task.Delay(options.Value.InitializationPollInterval, stoppingToken);
                     continue;

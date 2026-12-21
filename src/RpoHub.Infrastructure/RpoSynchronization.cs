@@ -17,7 +17,7 @@ public sealed class RpoSynchronization(
     ILogger<RpoSynchronization> logger,
     int batchSize)
 {
-    public async Task RunAsync(DateOnly snapshot, DateOnly through, CancellationToken ct)
+    public async Task RunAsync(DateOnly snapshot, DateOnly? through, CancellationToken ct)
     {
         if (through < snapshot) throw new ArgumentException("Target precedes the snapshot.");
         // Session ownership covers the gap between commits. Never reconnect and
@@ -36,6 +36,8 @@ public sealed class RpoSynchronization(
         await claim.ExecuteNonQueryAsync(ct);
 
         var history = await ReadHistoryAsync(db, snapshot, through, ct);
+        if (through is null && (history.Count == 0 || !history[0].Applied))
+            throw new InvalidOperationException("latest requires an already applied initialization.");
         if (history.Count == 0)
         {
             await start.ExecuteAsync(snapshot, ct);
@@ -50,7 +52,7 @@ public sealed class RpoSynchronization(
                 var result = await initialization.ImportNextAsync(last.Id, ct);
                 if (result.BatchCompleted) break;
                 if (result.FileId is null)
-                    throw new InvalidOperationException("Initialization is busy or a file exhausted its retries.");
+                    throw new InvalidOperationException($"Initialization {last.Id} stopped with {result.Status}.");
             }
         }
 
@@ -59,11 +61,34 @@ public sealed class RpoSynchronization(
         if (through == snapshot) return;
 
         var files = (await catalog.ListDailyFilesAsync(ct)).ToDictionary(f => f.Key, StringComparer.Ordinal);
+        if (through is null)
+        {
+            foreach (var key in files.Keys)
+            {
+                if (!DateOnly.TryParseExact(key, "'batch-daily/actual_'yyyy-MM-dd'.json.gz'",
+                        CultureInfo.InvariantCulture, DateTimeStyles.None, out var published))
+                    throw new InvalidDataException($"Unexpected daily package name {key}.");
+                if (through is null || published > through) through = published;
+            }
+            if (through is null) throw new InvalidDataException("Empty daily catalog.");
+            if (through < last.Date)
+                throw new InvalidDataException($"Catalog ends {through:yyyy-MM-dd} before checkpoint {last.Date:yyyy-MM-dd}.");
+            logger.LogInformation("Applied through {Applied:yyyy-MM-dd}, latest published export {Target:yyyy-MM-dd}.",
+                last.Date, through);
+            if (through < DateOnly.FromDateTime(DateTime.UtcNow))
+                logger.LogWarning("No export dated today (UTC) in the catalog. Check later for delayed publication.");
+        }
         foreach (var registered in history.Skip(1))
         {
             if (files.TryGetValue(Key(registered.Date), out var known) &&
                 (known.Size != registered.Size || known.ETag != registered.ETag))
                 throw new InvalidDataException($"Catalog changed for applied file {known.Key}.");
+        }
+
+        if (last.Date == through)
+        {
+            logger.LogInformation("No new daily exports.");
+            return;
         }
 
         using var client = clients.CreateClient("RpoPayload");
@@ -83,7 +108,7 @@ public sealed class RpoSynchronization(
 
     private sealed record Batch(Guid Id, DateOnly Date, string Status, bool Applied, long? Size, string? ETag);
 
-    private static async Task<List<Batch>> ReadHistoryAsync(SqlConnection db, DateOnly snapshot, DateOnly through, CancellationToken ct)
+    private static async Task<List<Batch>> ReadHistoryAsync(SqlConnection db, DateOnly snapshot, DateOnly? through, CancellationToken ct)
     {
         const string sql = """
             SELECT b.Id, b.SnapshotDate, b.BatchKind, b.Status, b.AppliedAtUtc,
