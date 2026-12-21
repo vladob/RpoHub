@@ -32,6 +32,8 @@ public sealed class RpoSynchronization(
             IF @rc < 0 THROW 51014, 'Another synchronization is active.', 1;
             IF OBJECT_ID('raw.UQ_RawSourceRecord_Observation','UQ') IS NULL
                 THROW 51015, 'Apply incremental schema script 008 first.', 1;
+            IF OBJECT_ID('etl.ProjectRpoChunk','P') IS NULL
+                THROW 51219, 'Apply RPO projection migration 010 first.', 1;
             """, db);
         await claim.ExecuteNonQueryAsync(ct);
 
@@ -45,6 +47,20 @@ public sealed class RpoSynchronization(
         }
 
         var last = history[^1];
+        // Never start a daily (or report a no-op) on a stale/partial backfill.
+        // On restart the target may already have committed projection chunks.
+        if (last.Applied || history.Count > 1)
+        {
+            await using var check = new SqlCommand("""
+                IF NOT EXISTS (SELECT 1 FROM etl.RpoProjectionState
+                    WHERE SourceCode='RPO' AND SchemaVersion=1 AND CoveredBatchId=@covered
+                    AND (Status='Ready' OR (Status='Building' AND TargetBatchId=@resume)))
+                    THROW 51220, 'Projection not current. Resume the RPO projection backfill first.', 1;
+                """, db);
+            check.Parameters.AddWithValue("@covered", last.Applied ? last.Id : history[^2].Id);
+            check.Parameters.Add("@resume", SqlDbType.UniqueIdentifier).Value = last.Applied ? DBNull.Value : last.Id;
+            await check.ExecuteNonQueryAsync(ct);
+        }
         if (last.Date == snapshot && last.Status == "Started")
         {
             while (true)
@@ -201,20 +217,21 @@ public sealed class RpoSynchronization(
             if (result.LockUnavailable) await Task.Delay(500, ct);
             else if (result.NormalizedRecords == 0) break;
         }
-        // An empty result alone does not prove that every pending row was eligible.
-        const string sql = """
-            IF EXISTS (SELECT 1 FROM raw.SourceRecord WHERE SourceCode='RPO' AND NormalizedAtUtc IS NULL)
-                OR EXISTS (SELECT 1 FROM raw.SourceRecord WHERE SourceCode='RPO' AND LegalLifecycleNormalizedAtUtc IS NULL)
-                THROW 51019, 'Normalization still pending. Resume this export.', 1;
-            UPDATE etl.ImportBatch SET AppliedAtUtc = SYSUTCDATETIME(), Status = 'Completed',
-                CompletedAtUtc = COALESCE(CompletedAtUtc,SYSUTCDATETIME())
-            WHERE Id = @id AND AppliedAtUtc IS NULL AND
-                ((BatchKind = 'Initialization' AND Status = 'Completed') OR (BatchKind = 'Daily' AND Status = 'Started'));
-            IF @@ROWCOUNT <> 1 THROW 51020, 'Unexpected checkpoint state.', 1;
-            """;
-        await using var command = new SqlCommand(sql, db) { CommandTimeout = 300 };
-        command.Parameters.AddWithValue("@id", id);
-        await command.ExecuteNonQueryAsync(ct);
-        logger.LogInformation("Applied RPO export {Date}.", date);
+        // Use the lock-owning session. SQL publishes both checkpoints in the
+        // final transaction, even if the core repeat shortcut did all prior work.
+        await using var project = new SqlCommand("etl.ProjectRpoChunk", db)
+            { CommandType = CommandType.StoredProcedure, CommandTimeout = 300 };
+        project.Parameters.AddWithValue("@BatchId", id);
+        project.Parameters.AddWithValue("@ChunkSize", Math.Min(batchSize, 250));
+        var projected = project.Parameters.Add("@Projected", SqlDbType.Int);
+        var complete = project.Parameters.Add("@Complete", SqlDbType.Bit);
+        projected.Direction = complete.Direction = ParameterDirection.Output;
+        long total = 0;
+        do
+        {
+            await project.ExecuteNonQueryAsync(ct);
+            total += (int)projected.Value;
+        } while (!(bool)complete.Value);
+        logger.LogInformation("Applied RPO export {Date}. Projected {Count} records in this run.", date, total);
     }
 }

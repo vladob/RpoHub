@@ -20,8 +20,10 @@ parser = argparse.ArgumentParser()
 parser.add_argument("database")
 parser.add_argument("--archive", type=Path, help="Optional verified December archive for real reversal fixtures")
 parser.add_argument("--configuration", choices=["Debug", "Release"], default="Debug")
+parser.add_argument("--worker", type=Path, help="Override the local worker DLL for isolated builds")
+parser.add_argument("--measure-daily", action="store_true", help="Run only a synthetic daily timing workload")
 args = parser.parse_args()
-worker = root / "src/RpoHub.Worker/bin" / args.configuration / "net8.0/RpoHub.Worker.dll"
+worker = args.worker.resolve() if args.worker else root / "src/RpoHub.Worker/bin" / args.configuration / "net8.0/RpoHub.Worker.dll"
 db = args.database
 if not re.fullmatch(r"RpoHub_Test_[A-Za-z0-9_]+", db):
     raise ValueError("Use a new disposable RpoHub_Test_* database")
@@ -203,9 +205,41 @@ check("NOT EXISTS (SELECT 1 FROM etl.ImportBatch) AND NOT EXISTS (SELECT 1 FROM 
 with tempfile.TemporaryDirectory() as tmp:
     folder = Path(tmp)
     scheduled("http://127.0.0.1:1/", "already applied initialization")
+    address = {"street": "Long " + "x" * 4100, "buildingIndex": "0008", "regNumber": 0,
+               "buildingNumber": "1/23", "municipality": {"value": "Town", "code": "0007", "codelistCode": "UCE"},
+               "validFrom": "2021-01-01"}
+    register = {"value": {"code": "001", "value": "Register", "codelistCode": "CL010112"},
+                "registrationOffices": [item("First office"), item("Second office", "2019-12-31")],
+                "registrationNumbers": [item("003"), item("003"), item("004", "bad-date")]}
+    a.update(sourceRegister=register, addresses=[dict(address, postalCodes=["00001", "00001"]),
+                                                {"validFrom": "2020-03-04", "validTo": "2020-03-04"}])
+    b.update(addresses=[dict(address, validTo="2026-12-06")])
+    new.update(addresses=[{"street": "Removed"}])
     part = "init_2026-12-05_001.json.gz"
     pack(folder, "batch-init/init_2026-12-05_list.txt", (part + "\n").encode())
     pack(folder, "batch-init/" + part, json.dumps({"exportDate": "2026-12-05", "results": [a]}).encode())
+    if args.measure_daily:
+        # Fixed, non-personal input for paired worker benchmarks. Both workers
+        # start from the same one-row fixture and a 500-row warm-up export.
+        env["Rpo__NormalizationBatchSize"] = "5000"
+        run(5)
+        for day in range(6, 13):
+            rows = []
+            for n in range(500):
+                revision = 6 if n % 2 == 0 else day
+                rows.append({"id": 800000000+n, "establishment": "2021-01-01",
+                             "fullNames": [item(f"Fixture {n}")], "sourceRegister": register,
+                             "addresses": [dict(address, street=f"Road {revision}", postalCodes=["00001"])]})
+            daily(day, rows)
+        run(6)
+        start = time.perf_counter()
+        run(12)
+        print(f"Six daily files elapsed_ms={(time.perf_counter()-start)*1000:.1f}")
+        print(sql("""SELECT CONVERT(char(10),SnapshotDate,23),DATEDIFF(ms,StartedAtUtc,AppliedAtUtc)
+                     FROM etl.ImportBatch WHERE SnapshotDate>'20261206' ORDER BY SnapshotDate"""))
+        check("(SELECT COUNT(*) FROM etl.ImportBatch WHERE AppliedAtUtc IS NOT NULL)=8")
+        raise SystemExit(0)
+
     # Stop at the boundary between the last raw commit and file completion.
     sql("""EXEC('CREATE TRIGGER FailCompletion ON etl.ImportFile AFTER UPDATE AS
          IF EXISTS(SELECT 1 FROM inserted WHERE Status = ''Imported'') THROW 51110, ''Test file interruption'', 1;')""")
@@ -230,7 +264,27 @@ with tempfile.TemporaryDirectory() as tmp:
     subject = sql("SELECT SubjectId FROM registry.SourceRecord WHERE SourceEntityId='900000001'")
     if not re.fullmatch("[0-9a-fA-F-]{36}", subject):
         raise AssertionError("Expected a mapped subject")
-    print("PASS local initialization and both normalization stages")
+    pid = int(sql("SELECT ProjectionId FROM registry.RpoProjection WHERE SourceEntityId='900000001'"))
+
+    def check_projection_a():
+        check(f"""(SELECT COUNT(*) FROM registry.RpoRegistrationOffice WHERE ProjectionId={pid})=2
+            AND (SELECT COUNT(*) FROM registry.RpoRegistrationNumber WHERE ProjectionId={pid})=3
+            AND (SELECT COUNT(*) FROM registry.RpoSeatAddress WHERE ProjectionId={pid})=2
+            AND EXISTS(SELECT 1 FROM registry.RpoRegister WHERE ProjectionId={pid} AND Code='001')
+            AND EXISTS(SELECT 1 FROM registry.RpoRegistrationNumber WHERE ProjectionId={pid}
+                AND Ordinal=2 AND ValidTo IS NULL AND ValidToInvalid=1)
+            AND EXISTS(SELECT 1 FROM registry.RpoRegistrationOffice WHERE ProjectionId={pid}
+                AND ValidFrom='20200101' AND ValidTo='20191231')
+            AND EXISTS(SELECT 1 FROM registry.RpoSeatAddress WHERE ProjectionId={pid} AND AddressOrdinal=0
+                AND MunicipalityCode='0007' AND MunicipalityListCode='UCE' AND RegNumberText='0'
+                AND BuildingNumber='1/23' AND BuildingIndex='0008' AND LEN(Street)=4105 AND ValidTo IS NULL)
+            AND EXISTS(SELECT 1 FROM registry.RpoSeatAddress WHERE ProjectionId={pid} AND AddressOrdinal=1
+                AND ValidFrom=ValidTo AND ValidFrom='20200304')
+            AND (SELECT COUNT(*) FROM registry.RpoSeatPostalCode WHERE ProjectionId={pid}
+                AND AddressOrdinal=0 AND PostalCode='00001')=2""")
+
+    check_projection_a()
+    print("PASS independent collections, duplicate occurrences, sparse, long text and exact endpoints")
 
     # Independent calls must ignore even a manually exposed incomplete row.
     sql("""BEGIN TRANSACTION;
@@ -285,6 +339,10 @@ with tempfile.TemporaryDirectory() as tmp:
         AND EXISTS(SELECT 1 FROM registry.SourceRecord s JOIN raw.SourceRecord r ON r.Id=s.CurrentRawRecordId
           JOIN etl.ImportFile f ON f.Id=r.ImportFileId WHERE s.SubjectId='{subject}' AND f.BatchKind='Daily')
         AND (SELECT COUNT(*) FROM registry.DataQualityObservation WHERE SourceEntityId='900000002')=1""")
+    day6 = int(sql(f"SELECT ProjectedRawRecordId FROM registry.RpoProjection WHERE ProjectionId={pid}"))
+    check(f"""EXISTS(SELECT 1 FROM registry.SourceRecord WHERE SourceEntityId='900000001'
+              AND CurrentRawRecordId={day6})""")
+    check_projection_a()
     run(6)
     good = path.read_bytes()
     saved = inventory["batch-daily/actual_2026-12-06.json.gz"]
@@ -306,7 +364,32 @@ with tempfile.TemporaryDirectory() as tmp:
     sql("DROP TRIGGER registry.FailLifecycle")
     # Staged raw data must suffice even with the package now offline.
     (folder / "batch-daily/actual_2026-12-07.json.gz").unlink()
-    run(7)
+    # A failed child replacement must leave the preceding projection intact.
+    sql("""EXEC('CREATE TRIGGER FailProjection ON registry.RpoSeatAddress AFTER INSERT AS
+        THROW 51132, ''Test projection rollback'', 1;')""")
+    run(7, "Test projection rollback")
+    sql("DROP TRIGGER registry.FailProjection")
+    check(f"""EXISTS(SELECT 1 FROM registry.RpoProjection WHERE ProjectionId={pid} AND ProjectedRawRecordId={day6})
+          AND (SELECT COUNT(*) FROM registry.RpoSeatPostalCode WHERE ProjectionId={pid})=2
+          AND EXISTS(SELECT 1 FROM etl.ImportBatch WHERE SnapshotDate='20261207' AND AppliedAtUtc IS NULL)""")
+
+    # Fail the final write after projection chunks have committed. Neither
+    # checkpoint may advance, and the next run must skip all committed chunks.
+    sql("""EXEC('CREATE TRIGGER FailCheckpoint ON etl.RpoProjectionState AFTER UPDATE AS
+         IF EXISTS(SELECT 1 FROM inserted WHERE Status=''Ready'') THROW 51133, ''Test checkpoint rollback'', 1;')""")
+    run(7, "Test checkpoint rollback")
+    sql("DROP TRIGGER etl.FailCheckpoint")
+    check("""EXISTS(SELECT 1 FROM etl.RpoProjectionState s JOIN etl.ImportBatch b ON b.Id=s.CoveredBatchId
+        WHERE s.Status='Building' AND s.AfterSourceEntityId IS NOT NULL AND b.SnapshotDate='20261206')
+        AND EXISTS(SELECT 1 FROM etl.ImportBatch WHERE SnapshotDate='20261207' AND AppliedAtUtc IS NULL)""")
+    assert "Projected 0 records" in run(7)
+    check(f"""EXISTS(SELECT 1 FROM registry.RpoSeatAddress WHERE ProjectionId={pid} AND ValidTo='20261206')
+        AND NOT EXISTS(SELECT 1 FROM registry.RpoSeatPostalCode WHERE ProjectionId={pid})
+        AND NOT EXISTS(SELECT 1 FROM registry.RpoRegistrationOffice WHERE ProjectionId={pid})
+        AND NOT EXISTS(SELECT 1 FROM registry.RpoRegister WHERE ProjectionId={pid})
+        AND NOT EXISTS(SELECT 1 FROM registry.RpoSeatAddress a JOIN registry.RpoProjection p
+          ON p.ProjectionId=a.ProjectionId WHERE p.SourceEntityId='900000002')""")
+    print("PASS projection rollback, atomic checkpoint, offline chunk resume, closed periods and removed arrays")
     check(f"""EXISTS(SELECT 1 FROM registry.Subject WHERE Id='{subject}' AND DisplayName='Second')
         AND EXISTS(SELECT 1 FROM registry.SubjectLifecycle WHERE SubjectId='{subject}' AND TerminatedOn='20261207')
         AND EXISTS(SELECT 1 FROM registry.Subject s JOIN registry.SourceRecord r ON r.SubjectId=s.Id
@@ -328,6 +411,10 @@ with tempfile.TemporaryDirectory() as tmp:
            WHERE s.Id='{subject}' AND s.DisplayName='First' AND l.TerminatedOn IS NULL AND f.RemoteKey LIKE '%12-08.json.gz')
         AND (SELECT COUNT(*) FROM registry.SubjectName WHERE SubjectId='{subject}')=1
         AND NOT EXISTS(SELECT 1 FROM registry.SubjectLegalForm WHERE SubjectId='{subject}' AND ValidTo IS NOT NULL)""")
+    check_projection_a()
+    check(f"""EXISTS(SELECT 1 FROM registry.RpoProjection p JOIN registry.SourceRecord s
+       ON s.SourceEntityId=p.SourceEntityId AND s.SourceCode=p.SourceCode
+       WHERE ProjectionId={pid} AND s.CurrentRawRecordId=p.ProjectedRawRecordId AND s.CurrentRawRecordId>{day6})""")
     print("PASS A -> B -> A, stable subject and corrected histories")
     if samples:
         run(20)
@@ -375,3 +462,32 @@ with tempfile.TemporaryDirectory() as tmp:
             http_fixture.shutdown()
             thread.join()
     print("PASS baseline guard, scheduled latest, overlap, gap, resume, no repeat payload, stale/malformed/empty catalog and exit logs")
+
+    # Simulate upgrading a database with working core/lifecycle checkpoints.
+    sql("""DELETE FROM registry.RpoSeatAddress;
+        DELETE FROM registry.RpoRegister;
+        DELETE FROM registry.RpoProjection;
+        UPDATE etl.RpoProjectionState SET Status='Empty',CoveredBatchId=NULL;""")
+    scheduled("http://127.0.0.1:1/", "Projection not current")
+    chunk = """DECLARE @n int,@done bit;
+        EXEC etl.ProjectRpoChunk @ChunkSize=1,@Projected=@n OUTPUT,@Complete=@done OUTPUT;"""
+    sql(chunk)
+    check("""(SELECT COUNT(*) FROM registry.RpoProjection)=1 AND
+        EXISTS(SELECT 1 FROM etl.RpoProjectionState WHERE Status='Building' AND AfterSourceEntityId IS NOT NULL)""")
+    sql(chunk + """WHILE @done=0 EXEC etl.ProjectRpoChunk @ChunkSize=2,@Projected=@n OUTPUT,@Complete=@done OUTPUT;""")
+    sql(chunk + "IF @done<>1 OR @n<>0 THROW 51135, 'Unexpected backfill work', 1;")
+    check("""NOT EXISTS(SELECT 1 FROM registry.SourceRecord s LEFT JOIN registry.RpoProjection p
+          ON p.SourceCode=s.SourceCode AND p.SourceEntityId=s.SourceEntityId
+          WHERE s.SourceCode='RPO' AND (p.ProjectionId IS NULL OR p.ProjectedRawRecordId<>s.CurrentRawRecordId))
+          AND EXISTS(SELECT 1 FROM etl.RpoProjectionState s JOIN etl.ImportBatch b ON s.CoveredBatchId=b.Id
+              WHERE s.Status='Ready' AND b.SnapshotDate=(SELECT MAX(SnapshotDate) FROM etl.ImportBatch))""")
+    print("PASS stale no-op refusal, backfill interruption, restart, exact coverage and idempotent rerun")
+
+    # A bad collection must not silently replace a good projection with an empty set.
+    # This is the last fixture and deliberately leaves an unapplied daily in the test database.
+    daily(last + 3, [dict(a, addresses={"unexpected": True})])
+    run(last + 3, "Invalid RPO register or address shape")
+    check("""EXISTS(SELECT 1 FROM etl.ImportBatch WHERE AppliedAtUtc IS NULL AND BatchKind='Daily')
+          AND EXISTS(SELECT 1 FROM registry.RpoProjection p JOIN registry.RpoSeatAddress a
+              ON a.ProjectionId=p.ProjectionId WHERE p.SourceEntityId='900000001' AND a.BuildingIndex='0008')""")
+    print("PASS malformed array blocks publication without losing prior projected rows")
