@@ -1,8 +1,10 @@
 using RpoHub.Application;
 using RpoHub.Infrastructure;
+using RpoHub.Web;
 
 var builder = WebApplication.CreateBuilder(args);
 builder.Services.AddRpoHubInfrastructure(builder.Configuration);
+builder.Services.AddBusinessApi(builder.Configuration);
 var app = builder.Build();
 
 app.MapGet("/", () => Results.Content("""
@@ -29,4 +31,5 @@ app.MapPost("/api/import/initialization/{batchId:guid}/import-next", async (Guid
     Results.Ok(await importer.ImportNextAsync(batchId, ct)));
 app.MapGet("/api/rpo/search/{ico}", (string ico, IRpoApiClient client, CancellationToken ct) => client.SearchByIcoAsync(ico, ct));
 app.MapPost("/api/import/discover", async (DiscoverRpoUpdates useCase, CancellationToken ct) => Results.Ok(new { discovered = await useCase.ExecuteAsync(ct) }));
+app.MapBusinessApi();
 app.Run();

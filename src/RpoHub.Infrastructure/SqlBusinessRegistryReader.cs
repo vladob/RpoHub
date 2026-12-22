@@ -9,6 +9,17 @@ public sealed class SqlBusinessRegistryReader(string connectionString) : IBusine
 {
     private static readonly JsonSerializerOptions JsonOptions = new() { PropertyNameCaseInsensitive = true };
 
+    public Task<BusinessReadStatus> GetStatusAsync(CancellationToken cancellationToken)
+        => ReadAsync<BusinessReadStatus>("business.GetStatus", _ => { }, cancellationToken);
+
+    public Task<BusinessSubjectVatRead> GetSubjectVatRegistrationsAsync(
+        Guid subjectId, bool includeRegistrationEvidence, CancellationToken cancellationToken)
+        => ReadAsync<BusinessSubjectVatRead>("business.GetSubjectVatRegistrations", parameters =>
+        {
+            parameters.Add("@SubjectId", SqlDbType.UniqueIdentifier).Value = subjectId;
+            parameters.Add("@IncludeRegistrationEvidence", SqlDbType.Bit).Value = includeRegistrationEvidence;
+        }, cancellationToken);
+
     public async Task<BusinessIdentifierResolution> ResolveIdentifiersAsync(
         IReadOnlyList<BusinessIdentifierRequest> requests, DateOnly effectiveOn,
         bool includeRegistrationEvidence, bool verifiedOnly, CancellationToken cancellationToken)
@@ -90,6 +101,10 @@ public sealed class SqlBusinessRegistryReader(string connectionString) : IBusine
         catch (SqlException error) when (error.Number == 51742)
         {
             throw new BusinessReadChangedException(error);
+        }
+        catch (SqlException error) when (error.Number is 51740 or 51741)
+        {
+            throw new BusinessReadLimitException(error);
         }
     }
 }

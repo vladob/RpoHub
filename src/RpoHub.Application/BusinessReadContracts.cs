@@ -2,6 +2,9 @@ namespace RpoHub.Application;
 
 public interface IBusinessRegistryReader
 {
+    Task<BusinessReadStatus> GetStatusAsync(CancellationToken cancellationToken);
+    Task<BusinessSubjectVatRead> GetSubjectVatRegistrationsAsync(
+        Guid subjectId, bool includeRegistrationEvidence, CancellationToken cancellationToken);
     Task<BusinessIdentifierResolution> ResolveIdentifiersAsync(
         IReadOnlyList<BusinessIdentifierRequest> requests, DateOnly effectiveOn,
         bool includeRegistrationEvidence, bool verifiedOnly, CancellationToken cancellationToken);
@@ -13,6 +16,15 @@ public interface IBusinessRegistryReader
 
 public sealed class BusinessReadChangedException(Exception innerException)
     : InvalidOperationException("The business evidence is changing. Retry after reading current source pins.", innerException);
+
+public sealed class BusinessReadLimitException(Exception innerException)
+    : InvalidOperationException("The business read exceeded the permitted request or result size.", innerException);
+
+public sealed record BusinessReadStatus(IReadOnlyList<BusinessSourcePin> Sources);
+
+public sealed record BusinessSubjectVatRead(Guid SubjectId, bool Found, bool IncludesRegistrationEvidence,
+    IReadOnlyList<BusinessSourcePin> Sources, IReadOnlyList<BusinessIdentifierAssertion> Assertions,
+    IReadOnlyList<BusinessFsRegistration> Registrations);
 
 public sealed record BusinessIdentifierRequest(long RequestId, string IdentifierTypeCode, string IdentifierValue);
 public sealed record BusinessSubjectRequest(long RequestId, Guid SubjectId);

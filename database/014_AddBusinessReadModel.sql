@@ -397,7 +397,12 @@ BEGIN
                 CONVERT(bit,CASE WHEN s.SubjectId IS NULL THEN 0 ELSE 1 END) AS Found,s.DisplayNameHint,
                 JSON_QUERY(COALESCE((SELECT v.* FROM business.vSubjectSource v WHERE v.SubjectId=s.SubjectId
                             ORDER BY v.SourceCode,v.SourceEntityId FOR JSON PATH,INCLUDE_NULL_VALUES),N'[]')) AS SourceLinks,
-                JSON_QUERY(COALESCE((SELECT i.* FROM business.vIdentifierAssertion i WHERE i.SubjectId=s.SubjectId
+                JSON_QUERY(COALESCE((SELECT i.*,
+                            CASE WHEN i.AssertionKind='AlgorithmicFs' THEN 'ObservationOnly' ELSE period.PeriodState END AS PeriodState,
+                            f.Freshness,f.PublishedRunId
+                            FROM business.vIdentifierAssertion i LEFT JOIN #Pins f ON f.SourceCode=i.SourceCode
+                            CROSS APPLY business.PeriodState(i.ValidFrom,i.ValidTo,@EffectiveOn) period
+                            WHERE i.SubjectId=s.SubjectId
                             ORDER BY i.IdentifierTypeCode,i.IdentifierValue,i.AssertionId FOR JSON PATH,INCLUDE_NULL_VALUES),N'[]')) AS Identifiers,
                 JSON_QUERY(COALESCE((SELECT n.* FROM business.SubjectNamesAt(s.SubjectId,@EffectiveOn) n
                             ORDER BY n.SourceCode,n.ValidFrom,n.NameId FOR JSON PATH,INCLUDE_NULL_VALUES),N'[]')) AS Names,
@@ -418,6 +423,77 @@ BEGIN
             FROM @Inputs q LEFT JOIN business.vSubject s ON q.SubjectId=s.SubjectId
             ORDER BY q.RequestId FOR JSON PATH,INCLUDE_NULL_VALUES
         ),N'[]')) AS Results FOR JSON PATH,WITHOUT_ARRAY_WRAPPER,INCLUDE_NULL_VALUES);
+    IF DATALENGTH(@result)>16777216 THROW 51741,'Response exceeds the bounded result size.',1;
+    EXEC business.AssertReadPins @pinsJson;
+    SELECT @result AS ResultJson;
+END;
+GO
+CREATE OR ALTER PROCEDURE business.GetStatus
+AS
+BEGIN
+    SET NOCOUNT ON;
+    DECLARE @result nvarchar(max)=(
+        SELECT JSON_QUERY(COALESCE((SELECT * FROM business.vSourceFreshness ORDER BY SourceCode
+                                    FOR JSON PATH,INCLUDE_NULL_VALUES),N'[]')) AS Sources
+        FOR JSON PATH,WITHOUT_ARRAY_WRAPPER
+    );
+    SELECT @result AS ResultJson;
+END;
+GO
+
+CREATE OR ALTER PROCEDURE business.GetSubjectVatRegistrations
+    @SubjectId uniqueidentifier,
+    @IncludeRegistrationEvidence bit=0
+AS
+BEGIN
+    SET NOCOUNT ON;
+    IF @SubjectId IS NULL OR @IncludeRegistrationEvidence IS NULL
+        THROW 51740,'A subject ID and evidence scope are required.',1;
+    SELECT * INTO #Pins FROM business.vSourceFreshness;
+    IF EXISTS(SELECT 1 FROM #Pins WHERE SourceCode='RPO' AND Freshness IN ('Busy','Pending'))
+        THROW 51742,'RPO projection is changing. Retry after the applied checkpoint is clean.',1;
+    DECLARE @pinsJson nvarchar(max)=(SELECT * FROM #Pins ORDER BY SourceCode FOR JSON PATH,INCLUDE_NULL_VALUES);
+    DECLARE @found bit=CASE WHEN EXISTS(SELECT 1 FROM business.vSubject WHERE SubjectId=@SubjectId) THEN 1 ELSE 0 END;
+    SELECT TOP (0) a.* INTO #Registration FROM business.vCurrentFsRegistration a;
+    IF @found=1 AND @IncludeRegistrationEvidence=1
+    BEGIN
+        DECLARE @run bigint,@freshness varchar(20);
+        SELECT @run=PublishedRunId,@freshness=Freshness FROM #Pins WHERE SourceCode='FS_DPHS';
+
+        -- Filter on the pinned decision before reading registration payload fields.
+        SELECT TOP (2001) d.RawRecordId
+        INTO #Matched
+        FROM registry.FsDecision d
+        WHERE d.SourceCode='FS_DPHS' AND d.FromRunId<=@run AND (d.UntilRunId IS NULL OR d.UntilRunId>@run)
+          AND (d.CandidateSubjectId=@SubjectId OR EXISTS(
+               SELECT 1 FROM OPENJSON(d.CandidatesJson) WITH(SubjectId uniqueidentifier) c WHERE c.SubjectId=@SubjectId))
+        OPTION(MAXDOP 1,RECOMPILE);
+        IF (SELECT COUNT(*) FROM #Matched)>2000
+            THROW 51741,'Registration evidence exceeds the bounded response.',1;
+        INSERT #Registration
+        SELECT a.*,@freshness,CONVERT(bit,CASE WHEN @freshness='Fresh' AND a.WasProjectedInRun=1 THEN 1 ELSE 0 END)
+        FROM #Matched m JOIN business.FsRegistrationAtRun(@run) a ON a.RawRecordId=m.RawRecordId
+        OPTION(MAXDOP 1,RECOMPILE);
+    END;
+
+    DECLARE @result nvarchar(max)=(
+        SELECT @SubjectId AS SubjectId,@found AS Found,@IncludeRegistrationEvidence AS IncludesRegistrationEvidence,
+            JSON_QUERY(@pinsJson) AS Sources,
+            JSON_QUERY(COALESCE((
+                SELECT i.*,f.Freshness,f.PublishedRunId,
+                       CONVERT(bit,CASE WHEN i.AssertionKind='AlgorithmicFs' AND f.Freshness='Fresh' THEN 1 ELSE 0 END) IsEligible
+                FROM business.vIdentifierAssertion i LEFT JOIN #Pins f ON f.SourceCode=i.SourceCode
+                WHERE @found=1 AND i.SubjectId=@SubjectId AND i.IdentifierTypeCode='VAT_ID'
+                ORDER BY i.SourceCode,i.IdentifierValue,i.AssertionId FOR JSON PATH,INCLUDE_NULL_VALUES
+            ),N'[]')) AS Assertions,
+            JSON_QUERY(COALESCE((
+                SELECT e.*,JSON_QUERY(e.CandidatesJson) AS Alternatives,
+                       JSON_QUERY((SELECT * FROM business.LastCorroboratedForClaim(e.RunId,e.RawRecordId)
+                                   FOR JSON PATH,WITHOUT_ARRAY_WRAPPER,INCLUDE_NULL_VALUES)) AS LastCorroborated
+                FROM #Registration e ORDER BY e.RawRecordId FOR JSON PATH,INCLUDE_NULL_VALUES
+            ),N'[]')) AS Registrations
+        FOR JSON PATH,WITHOUT_ARRAY_WRAPPER,INCLUDE_NULL_VALUES
+    );
     IF DATALENGTH(@result)>16777216 THROW 51741,'Response exceeds the bounded result size.',1;
     EXEC business.AssertReadPins @pinsJson;
     SELECT @result AS ResultJson;
