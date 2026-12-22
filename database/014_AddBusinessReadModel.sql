@@ -2,8 +2,10 @@
 SET ANSI_NULLS ON;
 SET QUOTED_IDENTIFIER ON;
 SET XACT_ABORT ON;
-IF DB_NAME() NOT LIKE 'RpoHub[_]Test[_]%'
-    THROW 51700, 'Business read model deployment is limited to isolated test catalogs.', 1;
+IF DB_NAME() NOT LIKE 'RpoHub[_]Test[_]%' AND
+    (DB_NAME()<>N'RegistersRpo2_20261220' OR CONVERT(sysname,SERVERPROPERTY('ServerName'))<>N'SRVHPV'
+     OR ISNULL(CONVERT(sysname,SESSION_CONTEXT(N'RpoHub.BusinessDevelopmentDdl')),N'')<>DB_NAME())
+    THROW 51700, 'Use the guarded development schema script for this catalog.', 1;
 IF OBJECT_ID('registry.RpoSeatAddress','U') IS NULL OR OBJECT_ID('etl.vFsAttributionFreshness','V') IS NULL
     THROW 51700, 'Install migrations 010 and operational 011 first.', 1;
 IF SCHEMA_ID('business') IS NULL EXEC(N'CREATE SCHEMA business AUTHORIZATION dbo;');
