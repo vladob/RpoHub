@@ -24,6 +24,7 @@ parser.add_argument("--worker", type=Path, help="Override the local worker DLL f
 parser.add_argument("--measure-daily", action="store_true", help="Run only a synthetic daily timing workload")
 parser.add_argument("--party", action="store_true", help="Exercise migration 012 party extraction and rollback")
 parser.add_argument("--economic", action="store_true", help="Exercise migration 013 economic and legal collections")
+parser.add_argument("--remaining", action="store_true", help="Exercise migration 015 units, shares, statistics and alternative names")
 args = parser.parse_args()
 worker = args.worker.resolve() if args.worker else root / "src/RpoHub.Worker/bin" / args.configuration / "net8.0/RpoHub.Worker.dll"
 db = args.database
@@ -257,6 +258,40 @@ with tempfile.TemporaryDirectory() as tmp:
             predecessors=[{"identifier": "00001234", "fullName": "Prior", "address": {}}])
         b.update(activities=[{"economicActivityDescription": "Corrected", "validTo": "2026-12-06"}],
                  deposits=[{"amount": "99999999999999999999999999999", "currency": euro}])
+    if args.remaining:
+        unit_address = dict(address, postalCodes=["00001", "00001"], validFrom="2020-03-04", validTo="2020-03-04")
+        unit_party = {"stakeholderType": {"code": "2", "codelistCode": "CL010109", "value": "Role"},
+                      "identifier": "0009", "fullName": "Reported org", "establishment": "2021-01-02",
+                      "termination": "bad-date", "validFrom": "2021-01-02", "validTo": "2019-01-02",
+                      "address": {"postalCodes": ["00002"], "street": "Private fixture street"},
+                      "personName": {"givenNames": ["A", "A"], "familyNames": ["B"], "givenFamilyNames": ["C"],
+                                     "formatedName": "A B", "prefixes": [{"code": "", "codelistCode": "TIT", "value": "Dr."}],
+                                     "postfixes": [{"code": "1", "codelistCode": "CL000063", "value": "X"}]}}
+        unit_named = {"identifier": "0007", "type": {"code": "1", "codelistCode": "CL010110", "value": "Type"},
+                      "establishment": "2021-04-04", "termination": "not-a-date",
+                      "fullNames": [item("First unit", "2019-01-01"), item("First unit")],
+                      "addresses": [unit_address, {"street": "Second address"}],
+                      "activities": [{"economicActivityDescription": "Activity",
+                                      "suspendedFrom": "2020-02-29", "suspendedTo": "2020-02-30"}],
+                      "stakeholders": [unit_party, {}]}
+        placeholder = {"identifier": "Neuveden\u00e9", "fullNames": [item("Placeholder")]}
+        share = {"shareType": {"code": "03", "codelistCode": "CL010111", "value": "Category"},
+                 "shareForm": "", "shareCurrency": {"code": "SKK", "codelistCode": "CL000083", "value": "Koruna"},
+                 "shareNominalValue": "0009007199254740993.0000000000", "amountOfFunds": 0.125,
+                 "transferability": "Terms " + "x" * 4100, "validFrom": "2021-01-02", "validTo": "2019-01-02",
+                 "personName": unit_party["personName"]}
+        a.update(organizationUnits=[placeholder, unit_named, dict(unit_named, fullNames=[item("Duplicate identifier")]),
+                                    {}, {"identifier": None}, {"identifier": ""}, {"identifier": "unrecognized"}],
+                 alternativeNames=[item("Alt"), item("Alt", "2019-01-01")],
+                 statisticalCodes={"statCodesActualization": "2021-02-03",
+                                   "mainActivity": {"code": "0012", "codelistCode": "CL010579", "value": "NACE"},
+                                   "esa2010": {"code": "00013", "codelistCode": "CL010010", "value": "ESA"}},
+                 shares=[share, {"shareNominalValue": None, "amountOfFunds": 0, "transferability": None,
+                                 "shareCurrency": None, "shareType": {}, "personName": {}},
+                         {"shareNominalValue": "1.12345678901", "amountOfFunds": "1e2"}])
+        new.update(organizationUnits=[{"identifier": "0007", "fullNames": [item("Separate root")]}])
+        b.update(organizationUnits=[unit_named, placeholder], shares=[{"amountOfFunds": 0}],
+                 statisticalCodes={"statCodesActualization": "invalid"})
     part = "init_2026-12-05_001.json.gz"
     pack(folder, "batch-init/init_2026-12-05_list.txt", (part + "\n").encode())
     pack(folder, "batch-init/" + part, json.dumps({"exportDate": "2026-12-05", "results": [a]}).encode())
@@ -281,6 +316,11 @@ with tempfile.TemporaryDirectory() as tmp:
                         activities=[dict(economicActivityDescription="Fixture activity")] * 8,
                         legalStatuses=a["legalStatuses"], authorizations=a["authorizations"],
                         equities=a["equities"], deposits=a["deposits"], successors=a["successors"])
+                if args.remaining:
+                    rows[-1].update(
+                        organizationUnits=[dict(unit_named, fullNames=[item(f"Unit {revision}")])],
+                        statisticalCodes=a["statisticalCodes"], shares=[dict(share, transferability="Term")],
+                        alternativeNames=a["alternativeNames"])
             daily(day, rows)
         run(6)
         start = time.perf_counter()
@@ -409,6 +449,58 @@ with tempfile.TemporaryDirectory() as tmp:
             IF @done<>1 OR @rows<>0 THROW 51590,'Expected Ready on resume',1;""")
         print("PASS economic and legal fields, long Unicode, exact amounts, name parts, directed succession and resume")
 
+    def check_remaining_a():
+        check(f"""(SELECT COUNT(*) FROM registry.RpoUnit WHERE ProjectionId={pid})=7
+            AND (SELECT COUNT(*) FROM registry.RpoUnit WHERE ProjectionId={pid} AND IdentifierText='0007'
+                  AND IdentifierStatus='Reported' AND EstablishedOn='20210404' AND TerminatedOnInvalid=1)=2
+            AND (SELECT COUNT(DISTINCT IdentifierStatus) FROM registry.RpoUnit WHERE ProjectionId={pid})=6
+            AND EXISTS(SELECT 1 FROM registry.RpoUnit u JOIN registry.RpoUnitName n ON n.UnitId=u.UnitId
+                 WHERE u.ProjectionId={pid} AND u.Ordinal=2 AND n.[Value]='Duplicate identifier')
+            AND EXISTS(SELECT 1 FROM registry.RpoUnit u JOIN registry.RpoUnitName n ON n.UnitId=u.UnitId
+                 WHERE u.ProjectionId={pid} AND u.Ordinal=1 AND n.Ordinal=0 AND n.ValidTo='20190101')
+            AND EXISTS(SELECT 1 FROM registry.RpoUnit u JOIN registry.RpoUnitActivity n ON n.UnitId=u.UnitId
+                 WHERE u.ProjectionId={pid} AND u.Ordinal=1 AND n.SuspendedFrom='20200229'
+                 AND n.SuspendedTo IS NULL AND n.SuspendedToInvalid=1)
+            AND (SELECT COUNT(*) FROM registry.RpoUnit u JOIN registry.RpoUnitPostalCode c ON c.UnitId=u.UnitId
+                 WHERE u.ProjectionId={pid} AND u.Ordinal=1 AND c.AddressOrdinal=0 AND c.PostalCode='00001')=2
+            AND EXISTS(SELECT 1 FROM registry.RpoUnit u JOIN registry.RpoUnitAddress a ON a.UnitId=u.UnitId
+                 WHERE u.ProjectionId={pid} AND u.Ordinal=1 AND a.Ordinal=0 AND a.ValidFrom=a.ValidTo AND RegNumberText='0')
+            AND EXISTS(SELECT 1 FROM registry.RpoUnit u JOIN registry.RpoUnitStakeholder s ON s.UnitId=u.UnitId
+                 JOIN registry.RpoUnitStakeholderPostalCode c ON c.StakeholderId=s.StakeholderId
+                 WHERE u.ProjectionId={pid} AND u.Ordinal=1 AND s.Ordinal=0 AND s.RelatedIdentifier='0009'
+                 AND s.StakeholderTypeListCode='CL010109' AND s.ValidTo='20190102' AND c.PostalCode='00002')
+            AND (SELECT COUNT(*) FROM registry.RpoUnit u JOIN registry.RpoUnitStakeholder s ON s.UnitId=u.UnitId
+                 JOIN registry.RpoUnitStakeholderNamePart n ON n.StakeholderId=s.StakeholderId
+                 WHERE u.ProjectionId={pid} AND u.Ordinal=1 AND s.Ordinal=0)=6
+            AND (SELECT COUNT(*) FROM registry.RpoAlternativeName WHERE ProjectionId={pid} AND [Value]='Alt')=2
+            AND EXISTS(SELECT 1 FROM registry.RpoStatisticalClassification WHERE ProjectionId={pid}
+                 AND ActualizedOn='20210203' AND Esa2010Code='00013' AND MainActivityCode='0012')
+            AND EXISTS(SELECT 1 FROM registry.RpoShare WHERE ProjectionId={pid} AND Ordinal=0 AND
+                 ShareTypeCode='03' AND ShareFormTokenType=1 AND DATALENGTH(ShareForm)=0
+                 AND ShareCurrencyCode='SKK' AND NominalValueText='0009007199254740993.0000000000'
+                 AND NominalValueTokenType=1 AND NominalValueDecimal=9007199254740993
+                 AND AmountOfFundsTokenType=2 AND AmountOfFundsDecimal=0.125
+                 AND LEN(Transferability)=4106 AND ValidTo='20190102')
+            AND EXISTS(SELECT 1 FROM registry.RpoShare WHERE ProjectionId={pid} AND Ordinal=1 AND
+                 NominalValueTokenType=0 AND NominalValueInvalid=0 AND AmountOfFundsDecimal=0
+                 AND TransferabilityTokenType=0 AND ShareCurrencyTokenType=0 AND ShareTypeTokenType=5
+                 AND PersonNameTokenType=5 AND ShareFormTokenType IS NULL)
+            AND EXISTS(SELECT 1 FROM registry.RpoShare WHERE ProjectionId={pid} AND Ordinal=2 AND
+                 NominalValueInvalid=1 AND NominalValueDecimal IS NULL AND AmountOfFundsInvalid=1)
+            AND (SELECT COUNT(*) FROM registry.RpoShare s JOIN registry.RpoShareNamePart n ON n.ShareId=s.ShareId
+                 WHERE s.ProjectionId={pid} AND s.Ordinal=0)=6
+            AND EXISTS(SELECT 1 FROM registry.RpoUnitCoverage c JOIN registry.RpoProjection p
+                ON p.ProjectionId=c.ProjectionId AND c.ProjectedRawRecordId=p.ProjectedRawRecordId WHERE p.ProjectionId={pid})""")
+
+    if args.remaining:
+        check_remaining_a()
+        sql("""DECLARE @rows int,@done bit;
+            EXEC etl.BackfillRpoUnitChunk @ChunkSize=1,@Projected=@rows OUTPUT,@Complete=@done OUTPUT;
+            IF @done<>0 OR @rows<>0 THROW 51790,'Expected bounded key walk over current markers',1;
+            EXEC etl.BackfillRpoUnitChunk @ChunkSize=1,@Projected=@rows OUTPUT,@Complete=@done OUTPUT;
+            IF @done<>1 OR @rows<>0 THROW 51790,'Expected Ready on resume',1;""")
+        print("PASS unit occurrence grain, nested ownership, source dates, statistics, alternative names and share tokens")
+
     # Independent calls must ignore even a manually exposed incomplete row.
     sql("""BEGIN TRANSACTION;
         DECLARE @file uniqueidentifier=NEWID();
@@ -463,6 +555,9 @@ with tempfile.TemporaryDirectory() as tmp:
           JOIN etl.ImportFile f ON f.Id=r.ImportFileId WHERE s.SubjectId='{subject}' AND f.BatchKind='Daily')
         AND (SELECT COUNT(*) FROM registry.DataQualityObservation WHERE SourceEntityId='900000002')=1""")
     day6 = int(sql(f"SELECT ProjectedRawRecordId FROM registry.RpoProjection WHERE ProjectionId={pid}"))
+    if args.remaining:
+        check("""(SELECT COUNT(DISTINCT u.ProjectionId) FROM registry.RpoUnit u JOIN registry.RpoProjection p
+            ON p.ProjectionId=u.ProjectionId WHERE p.SourceEntityId IN ('900000001','900000002') AND u.IdentifierText='0007')=2""")
     check(f"""EXISTS(SELECT 1 FROM registry.SourceRecord WHERE SourceEntityId='900000001'
               AND CurrentRawRecordId={day6})""")
     check_projection_a()
@@ -498,6 +593,20 @@ with tempfile.TemporaryDirectory() as tmp:
         check(f"""EXISTS(SELECT 1 FROM registry.RpoProjection WHERE ProjectionId={pid} AND ProjectedRawRecordId={day6})
             AND EXISTS(SELECT 1 FROM etl.ImportBatch WHERE SnapshotDate='20261207' AND AppliedAtUtc IS NULL)""")
         print("PASS economic write failure rolls back economic, party and base pointers")
+    if args.remaining:
+        old_unit = int(sql(f"SELECT UnitId FROM registry.RpoUnit WHERE ProjectionId={pid} AND Ordinal=1"))
+        sql("""EXEC('CREATE TRIGGER FailUnitPostal ON registry.RpoUnitPostalCode AFTER INSERT AS
+            THROW 51791, ''Test unit rollback'', 1;')""")
+        run(7, "Test unit rollback")
+        sql("DROP TRIGGER registry.FailUnitPostal")
+        check_remaining_a()
+        if args.economic:
+            check_economic_a()
+        if args.party:
+            check_party_a()
+        check(f"""EXISTS(SELECT 1 FROM registry.RpoProjection WHERE ProjectionId={pid} AND ProjectedRawRecordId={day6})
+            AND EXISTS(SELECT 1 FROM etl.ImportBatch WHERE SnapshotDate='20261207' AND AppliedAtUtc IS NULL)""")
+        print("PASS unit child failure rolls back unit, economic, party and base writes")
     # A failed child replacement must leave the preceding projection intact.
     if args.party:
         sql("""EXEC('CREATE TRIGGER FailParty ON registry.RpoPartyPostalCode AFTER INSERT AS
@@ -526,6 +635,16 @@ with tempfile.TemporaryDirectory() as tmp:
         WHERE s.Status='Building' AND s.AfterSourceEntityId IS NOT NULL AND b.SnapshotDate='20261206')
         AND EXISTS(SELECT 1 FROM etl.ImportBatch WHERE SnapshotDate='20261207' AND AppliedAtUtc IS NULL)""")
     assert "Projected 0 records" in run(7)
+    if args.remaining:
+        check(f"""(SELECT COUNT(*) FROM registry.RpoUnit WHERE ProjectionId={pid})=2
+            AND EXISTS(SELECT 1 FROM registry.RpoUnit WHERE ProjectionId={pid} AND IdentifierText='0007'
+                       AND Ordinal=0 AND UnitId<>{old_unit})
+            AND NOT EXISTS(SELECT 1 FROM registry.RpoUnit WHERE UnitId={old_unit})
+            AND NOT EXISTS(SELECT 1 FROM registry.RpoAlternativeName WHERE ProjectionId={pid})
+            AND NOT EXISTS(SELECT 1 FROM registry.RpoUnit u JOIN registry.RpoProjection p ON p.ProjectionId=u.ProjectionId
+                WHERE p.SourceEntityId='900000002')
+            AND EXISTS(SELECT 1 FROM registry.RpoStatisticalClassification WHERE ProjectionId={pid}
+                AND ActualizedOn IS NULL AND ActualizedOnInvalid=1)""")
     if args.economic:
         check(f"""(SELECT COUNT(*) FROM registry.RpoActivity WHERE ProjectionId={pid})=1
             AND EXISTS(SELECT 1 FROM registry.RpoActivity WHERE ProjectionId={pid} AND ValidTo='20261206'
@@ -559,6 +678,9 @@ with tempfile.TemporaryDirectory() as tmp:
     print("PASS lifecycle interruption/restart without package, sparse fields and closed intervals")
 
     run(8)
+    if args.remaining:
+        check_remaining_a()
+        print("PASS unit reorder, omission, new occurrence keys, offline resume and A to B to A")
     if args.economic:
         check_economic_a()
         print("PASS economic removal, corrected periods, offline retry and A to B to A")
@@ -648,7 +770,12 @@ with tempfile.TemporaryDirectory() as tmp:
     # A bad collection must not silently replace a good projection with an empty set.
     # This is the last fixture and deliberately leaves an unapplied daily in the test database.
     daily(last + 3, [dict(a, addresses={"unexpected": True})])
-    if args.economic:
+    if args.remaining:
+        pid = int(sql("SELECT ProjectionId FROM registry.RpoProjection WHERE SourceEntityId='900000001'"))
+        daily(last + 3, [dict(a, organizationUnits=[{"stakeholders": {"wrong": "shape"}}])])
+        run(last + 3, "Unexpected known root property type")
+        check_remaining_a()
+    elif args.economic:
         pid = int(sql("SELECT ProjectionId FROM registry.RpoProjection WHERE SourceEntityId='900000001'"))
         daily(last + 3, [dict(a, activities=[{"validFrom": {"wrong": "shape"}}])])
         run(last + 3, "Unexpected economic or legal property type")
