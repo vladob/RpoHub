@@ -12,7 +12,18 @@ using RpoHub.Infrastructure;
 using RpoHub.Web;
 
 CultureInfo.CurrentCulture = CultureInfo.InvariantCulture;
-if (args is not ([] or ["--sql"])) throw new ArgumentException("Expected no arguments or --sql.");
+if (args is ["--development", var samplesPath])
+{
+    await DevelopmentKestrel.RunChecksAsync(samplesPath);
+    return;
+}
+if (args is ["--serve-development"])
+{
+    await DevelopmentKestrel.ServeAsync();
+    return;
+}
+if (args is not ([] or ["--sql"]))
+    throw new ArgumentException("Expected no arguments, --sql, --development <samples.json>, or --serve-development.");
 if (args is ["--sql"])
 {
     var connection = $"Server=lpc:{Environment.MachineName};Database=RpoHub_Test_FS011_Business;Integrated Security=True;Encrypt=Optional;";

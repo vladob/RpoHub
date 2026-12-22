@@ -6,5 +6,7 @@
   </PropertyGroup>
   <ItemGroup>
     <ProjectReference Include="../../src/RpoHub.Web/RpoHub.Web.csproj" />
+    <Content Include="../../scripts/Verify-BusinessDevelopmentReader.sql"
+             Link="Verify-BusinessDevelopmentReader.sql" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 </Project>
