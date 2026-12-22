@@ -23,6 +23,7 @@ parser.add_argument("--configuration", choices=["Debug", "Release"], default="De
 parser.add_argument("--worker", type=Path, help="Override the local worker DLL for isolated builds")
 parser.add_argument("--measure-daily", action="store_true", help="Run only a synthetic daily timing workload")
 parser.add_argument("--party", action="store_true", help="Exercise migration 012 party extraction and rollback")
+parser.add_argument("--economic", action="store_true", help="Exercise migration 013 economic and legal collections")
 args = parser.parse_args()
 worker = args.worker.resolve() if args.worker else root / "src/RpoHub.Worker/bin" / args.configuration / "net8.0/RpoHub.Worker.dll"
 db = args.database
@@ -230,6 +231,32 @@ with tempfile.TemporaryDirectory() as tmp:
             {"stakeholderType": {"code": "2", "codelistCode": "CL010109", "value": "Owner"}}])
         b.update(stakeholders=[{"address": {"postalCodes": ["00002"], "validTo": "2026-12-06"},
                                 "fullName": "Changed", "validTo": "2026-12-06"}])
+    if args.economic:
+        euro = {"code": "EUR", "codelistCode": "CL000083", "value": "Euro"}
+        a.update(
+            activities=[
+                {"economicActivityDescription": "Long " + "x" * 17000, "validFrom": "2021-01-02",
+                 "validTo": "2019-01-01", "suspendedFrom": "2020-02-29", "suspendedTo": "2020-02-30"},
+                {"economicActivityDescription": "Repeated"},
+                {"economicActivityDescription": "Repeated"}],
+            legalStatuses=[{"value": {"code": "00", "codelistCode": "CL010108", "value": "Status"}}],
+            authorizations=[item("Independent grant")],
+            otherLegalFacts=[item(""), item("Independent fact")],
+            equities=[
+                {"value": "0009007199254740993.0000000000", "valuePaid": 0.125,
+                 "valueApproved": "1.12345678901", "currency": euro},
+                {"value": "1e2", "valuePaid": "000.000000000000", "valueApproved": "",
+                 "currency": {"code": "SKK", "codelistCode": "CL000083"}}, {"value": None}],
+            deposits=[{"amount": "-1.23500", "currency": euro, "type": "Cash",
+                       "fullName": "Reported name", "personName": {"givenNames": ["A", "A"],
+                       "familyNames": ["B"], "givenFamilyNames": ["C"], "formatedName": "A B",
+                       "prefixes": [{"code": "", "codelistCode": "CL000062", "value": "Dr."}],
+                       "postfixes": [{"code": "01", "codelistCode": "CL000063", "value": "X"}]}}],
+            successors=[{"identifier": "00001234", "fullName": "Next",
+                         "address": dict(address, postalCodes=["00001", "00001"])}],
+            predecessors=[{"identifier": "00001234", "fullName": "Prior", "address": {}}])
+        b.update(activities=[{"economicActivityDescription": "Corrected", "validTo": "2026-12-06"}],
+                 deposits=[{"amount": "99999999999999999999999999999", "currency": euro}])
     part = "init_2026-12-05_001.json.gz"
     pack(folder, "batch-init/init_2026-12-05_list.txt", (part + "\n").encode())
     pack(folder, "batch-init/" + part, json.dumps({"exportDate": "2026-12-05", "results": [a]}).encode())
@@ -249,6 +276,11 @@ with tempfile.TemporaryDirectory() as tmp:
                     rows[-1].update(
                         statutoryBodies=[dict(party, address={"street": f"Road {revision}", "postalCodes": ["00001"]})],
                         stakeholders=[{"identifier": "00001234", "fullName": "Related organization"}])
+                if args.economic:
+                    rows[-1].update(
+                        activities=[dict(economicActivityDescription="Fixture activity")] * 8,
+                        legalStatuses=a["legalStatuses"], authorizations=a["authorizations"],
+                        equities=a["equities"], deposits=a["deposits"], successors=a["successors"])
             daily(day, rows)
         run(6)
         start = time.perf_counter()
@@ -335,6 +367,48 @@ with tempfile.TemporaryDirectory() as tmp:
             IF @done<>1 OR @rows<>0 THROW 51390,'Expected Ready on resume',1;""")
         print("PASS party full fields, independent role and name ordinals, validity and bounded resume")
 
+    def check_economic_a():
+        check(f"""(SELECT COUNT(*) FROM registry.RpoActivity WHERE ProjectionId={pid})=3
+         AND EXISTS(SELECT 1 FROM registry.RpoActivity WHERE ProjectionId={pid} AND Ordinal=0 AND
+          LEN(EconomicActivityDescription)=17005 AND ValidFrom='20210102' AND ValidTo='20190101'
+          AND SuspendedFrom='20200229' AND SuspendedTo IS NULL AND SuspendedToInvalid=1)
+         AND EXISTS(SELECT 1 FROM registry.RpoLegalStatus WHERE ProjectionId={pid} AND StatusCode='00'
+          AND StatusListCode='CL010108' AND StatusLabel='Status')
+         AND EXISTS(SELECT 1 FROM registry.RpoAuthorization WHERE ProjectionId={pid} AND [Value]='Independent grant')
+         AND (SELECT COUNT(*) FROM registry.RpoOtherLegalFact WHERE ProjectionId={pid})=2
+         AND EXISTS(SELECT 1 FROM registry.RpoOtherLegalFact WHERE ProjectionId={pid} AND DATALENGTH([Value])=0)
+         AND EXISTS(SELECT 1 FROM registry.RpoEquity WHERE ProjectionId={pid} AND Ordinal=0
+           AND ValueText='0009007199254740993.0000000000' AND ValueTokenType=1 AND ValueDecimal=9007199254740993
+           AND ValuePaidText='0.125' AND ValuePaidTokenType=2 AND ValuePaidDecimal=0.125
+           AND ValueApprovedText='1.12345678901' AND ValueApprovedDecimal IS NULL AND ValueApprovedInvalid=1
+           AND CurrencyCode='EUR' AND CurrencyListCode='CL000083')
+         AND EXISTS(SELECT 1 FROM registry.RpoEquity WHERE ProjectionId={pid} AND Ordinal=1
+           AND ValueInvalid=1 AND ValueDecimal IS NULL AND ValuePaidDecimal=0 AND ValuePaidInvalid=0
+           AND ValueApprovedInvalid=1 AND ValueApprovedDecimal IS NULL AND CurrencyCode='SKK')
+         AND EXISTS(SELECT 1 FROM registry.RpoEquity WHERE ProjectionId={pid} AND Ordinal=2
+           AND ValueText IS NULL AND ValueTokenType=0 AND ValueInvalid=0 AND ValuePaidTokenType IS NULL)
+         AND EXISTS(SELECT 1 FROM registry.RpoDeposit WHERE ProjectionId={pid} AND AmountText='-1.23500'
+           AND AmountDecimal=-1.235 AND AmountTokenType=1 AND DepositType='Cash' AND FullName='Reported name'
+           AND HasPersonName=1 AND FormattedPersonName='A B')
+         AND (SELECT COUNT(*) FROM registry.RpoDepositNamePart n JOIN registry.RpoDeposit d ON d.DepositId=n.DepositId
+           WHERE d.ProjectionId={pid})=6
+         AND (SELECT COUNT(*) FROM registry.RpoSuccession WHERE ProjectionId={pid} AND RelatedIdentifier='00001234')=2
+         AND (SELECT COUNT(*) FROM registry.RpoSuccessionPostalCode c JOIN registry.RpoSuccession s
+           ON s.SuccessionId=c.SuccessionId WHERE s.ProjectionId={pid} AND s.Direction=1 AND c.PostalCode='00001')=2
+         AND EXISTS(SELECT 1 FROM registry.RpoSuccessionAddress a JOIN registry.RpoSuccession s
+           ON s.SuccessionId=a.SuccessionId WHERE s.ProjectionId={pid} AND s.Direction=2 AND a.Street IS NULL)
+         AND EXISTS(SELECT 1 FROM registry.RpoEconomicCoverage c JOIN registry.RpoProjection p
+            ON p.ProjectionId=c.ProjectionId AND c.ProjectedRawRecordId=p.ProjectedRawRecordId WHERE p.ProjectionId={pid})""")
+
+    if args.economic:
+        check_economic_a()
+        sql("""DECLARE @rows int,@done bit;
+            EXEC etl.BackfillRpoEconomicChunk @ChunkSize=1,@Projected=@rows OUTPUT,@Complete=@done OUTPUT;
+            IF @done<>0 OR @rows<>0 THROW 51590,'Expected bounded key walk over current markers',1;
+            EXEC etl.BackfillRpoEconomicChunk @ChunkSize=1,@Projected=@rows OUTPUT,@Complete=@done OUTPUT;
+            IF @done<>1 OR @rows<>0 THROW 51590,'Expected Ready on resume',1;""")
+        print("PASS economic and legal fields, long Unicode, exact amounts, name parts, directed succession and resume")
+
     # Independent calls must ignore even a manually exposed incomplete row.
     sql("""BEGIN TRANSACTION;
         DECLARE @file uniqueidentifier=NEWID();
@@ -413,6 +487,17 @@ with tempfile.TemporaryDirectory() as tmp:
     sql("DROP TRIGGER registry.FailLifecycle")
     # Staged raw data must suffice even with the package now offline.
     (folder / "batch-daily/actual_2026-12-07.json.gz").unlink()
+    if args.economic:
+        sql("""EXEC('CREATE TRIGGER FailEconomic ON registry.RpoActivity AFTER INSERT AS
+            THROW 51591, ''Test economic rollback'', 1;')""")
+        run(7, "Test economic rollback")
+        sql("DROP TRIGGER registry.FailEconomic")
+        check_economic_a()
+        if args.party:
+            check_party_a()
+        check(f"""EXISTS(SELECT 1 FROM registry.RpoProjection WHERE ProjectionId={pid} AND ProjectedRawRecordId={day6})
+            AND EXISTS(SELECT 1 FROM etl.ImportBatch WHERE SnapshotDate='20261207' AND AppliedAtUtc IS NULL)""")
+        print("PASS economic write failure rolls back economic, party and base pointers")
     # A failed child replacement must leave the preceding projection intact.
     if args.party:
         sql("""EXEC('CREATE TRIGGER FailParty ON registry.RpoPartyPostalCode AFTER INSERT AS
@@ -441,6 +526,13 @@ with tempfile.TemporaryDirectory() as tmp:
         WHERE s.Status='Building' AND s.AfterSourceEntityId IS NOT NULL AND b.SnapshotDate='20261206')
         AND EXISTS(SELECT 1 FROM etl.ImportBatch WHERE SnapshotDate='20261207' AND AppliedAtUtc IS NULL)""")
     assert "Projected 0 records" in run(7)
+    if args.economic:
+        check(f"""(SELECT COUNT(*) FROM registry.RpoActivity WHERE ProjectionId={pid})=1
+            AND EXISTS(SELECT 1 FROM registry.RpoActivity WHERE ProjectionId={pid} AND ValidTo='20261206'
+              AND EconomicActivityDescription='Corrected')
+            AND EXISTS(SELECT 1 FROM registry.RpoDeposit WHERE ProjectionId={pid} AND AmountDecimal IS NULL AND AmountInvalid=1)
+            AND NOT EXISTS(SELECT 1 FROM registry.RpoEquity WHERE ProjectionId={pid})
+            AND NOT EXISTS(SELECT 1 FROM registry.RpoSuccession WHERE ProjectionId={pid})""")
     if args.party:
         check(f"""(SELECT COUNT(*) FROM registry.RpoPartyOccurrence WHERE ProjectionId={pid})=1
             AND EXISTS(SELECT 1 FROM registry.RpoPartyOccurrence o JOIN registry.RpoPartyAddress a
@@ -467,6 +559,9 @@ with tempfile.TemporaryDirectory() as tmp:
     print("PASS lifecycle interruption/restart without package, sparse fields and closed intervals")
 
     run(8)
+    if args.economic:
+        check_economic_a()
+        print("PASS economic removal, corrected periods, offline retry and A to B to A")
     if args.party:
         check_party_a()
         print("PASS party role removal, corrected periods, offline retry and A to B to A")
@@ -553,7 +648,13 @@ with tempfile.TemporaryDirectory() as tmp:
     # A bad collection must not silently replace a good projection with an empty set.
     # This is the last fixture and deliberately leaves an unapplied daily in the test database.
     daily(last + 3, [dict(a, addresses={"unexpected": True})])
-    run(last + 3, "Invalid RPO register or address shape")
+    if args.economic:
+        pid = int(sql("SELECT ProjectionId FROM registry.RpoProjection WHERE SourceEntityId='900000001'"))
+        daily(last + 3, [dict(a, activities=[{"validFrom": {"wrong": "shape"}}])])
+        run(last + 3, "Unexpected economic or legal property type")
+        check_economic_a()
+    else:
+        run(last + 3, "Invalid RPO register or address shape")
     check("""EXISTS(SELECT 1 FROM etl.ImportBatch WHERE AppliedAtUtc IS NULL AND BatchKind='Daily')
           AND EXISTS(SELECT 1 FROM registry.RpoProjection p JOIN registry.RpoSeatAddress a
               ON a.ProjectionId=p.ProjectionId WHERE p.SourceEntityId='900000001' AND a.BuildingIndex='0008')""")
